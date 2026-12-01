@@ -32,6 +32,7 @@ Author(s): Brian Bay (OSU)
 #include <cstdlib>
 #include <ctime>
 #include <cstdint>
+#include <iterator>
 
 // for new point cloud read code
 #include <cerrno>

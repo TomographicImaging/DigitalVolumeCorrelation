@@ -130,7 +130,9 @@ int main(int argc, char *argv[])
 		return 0;
 	}
 
-	// check and process command line flags that proceed to run
+	// check and process command line flags that modify run
+	// on command line add "-map #" where # is the label of a point to map
+	// mapping is slow, progress is sent to cout
 	int map_label;
 	bool map_on = false;
 	if (in.find_flag("-map", argc, argv, map_label)) {	

@@ -2130,7 +2130,42 @@ std::string InputRead::help_to_html(const std::string &help, const std::string &
 	}
 	return out.str();
 }
+/******************************************************************************/
+// Read a file and return its contents as a base64 string ("" if the file can't be opened).
+std::string base64_file(const std::string& path)
+{
+    std::ifstream in(path, std::ios::binary);
+    if (!in) {
+        std::cerr << "Warning: cannot open image " << path << "\n";
+        return "";
+    }
+    std::vector<unsigned char> data((std::istreambuf_iterator<char>(in)),
+                                     std::istreambuf_iterator<char>());
 
+    static const char tbl[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(((data.size() + 2) / 3) * 4);
+
+    size_t i = 0;
+    for (; i + 2 < data.size(); i += 3) {          // full 3-byte groups
+        unsigned v = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
+        out += tbl[(v >> 18) & 63];
+        out += tbl[(v >> 12) & 63];
+        out += tbl[(v >> 6) & 63];
+        out += tbl[v & 63];
+    }
+    if (i < data.size()) {                           // 1 or 2 leftover bytes
+        unsigned v = data[i] << 16;
+        bool two = (i + 1 < data.size());
+        if (two) v |= data[i + 1] << 8;
+        out += tbl[(v >> 18) & 63];
+        out += tbl[(v >> 12) & 63];
+        out += two ? tbl[(v >> 6) & 63] : '=';
+        out += '=';
+    }
+    return out;
+}
 /******************************************************************************/
 int InputRead::print_manual_html(std::ofstream &file)
 {
@@ -2301,10 +2336,34 @@ int InputRead::print_manual_html(std::ofstream &file)
 			The combination of large image volumes and I/O-based versus DRAM-based data access leads to preferred data storage formats. 
 			Many volumetric imaging codes generate folders of individual tif (or similar) files. These are convenient for quick access to individual 
 			slices, but are not conducive to retrieval of volume data blocks as these cross between adjacent individual files. 
-			The most efficient process is storage of image data in (headerless) raw format or single-header formats with raw data following. 
-			Both are supported via the dvc_input file. 
+			Storage of voxel data as a single continuous block supports efficient retrievel and is required by the <i>dvc</i> code.  
 			</p>
 
+			<p>
+			Three volumetric image data formats are supported.
+			</p>
+			)html"
+
+			// table format is not as good when tucked into the R"html()html" pair, seperated out into traditional style
+	        "<table class=\"grid\">\n<tr><th>Format</th><th>Description</th></tr>\n"
+	        "<tr><td><code>.raw</code></td><td>Headerless or fixed-length header files with user-supplied voxel space dimensions</td></tr>\n"
+	        "<tr><td><code>.npy</code></td><td>NumPy multidimensional arrays with header-supplied voxel space dimensions</td></tr>\n"
+	        "<tr><td><code>.tif</code></td><td>Multi-image voxel data storage with voxel space dimensions in tif header format</td></tr>\n"
+	        "</table>\n";
+
+//	file << "<figure>\n"
+//	        "<img src=\"png_test_1.png\" alt=\"Example raw file import in ImageJ/Fiji\" width=\"300\">\n"
+//	        "<figcaption>Figure 1. Example raw file import in ImageJ/Fiji.</figcaption>\n"
+//	        "</figure>\n";
+
+	file << "<figure>\n"
+	        "<img src=\"data:image/jpeg;base64," << base64_file("/Users/Brian/Desktop/dvc_strain_test/lava/manual_images/import_raw_scan_slices.jpg") << "\" "
+	        "alt=\"ImageJ/Fiji import of downsampled lava data set with slices in top-to-bottom scan order.\" width=\"700\">\n"
+	        "<figcaption>Figure 1. ImageJ/Fiji import of downsampled lava data set with slices in top-to-bottom scan order.</figcaption>\n"
+	        "</figure>\n";
+
+	file << 
+			R"html(
 			<p>
 			A common practice with individual tif files (or other formats) is importing as a stack in ImageJ/Fiji (or similar) then 
 			exporting as a raw file. Including the slice dimensions (x,y) and number of slices (z) in the raw file name is useful; these become 
