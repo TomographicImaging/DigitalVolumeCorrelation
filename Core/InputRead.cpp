@@ -25,6 +25,18 @@ Author(s): Brian Bay (OSU)
 #include <cctype>
 #include <cstdio>
 
+#include "tiff_stack_info.h"
+#include "npyparse.h"
+
+// figures for the manual
+// 1. Create a jpg, scale close to final display size, save in ImageJ/Fiji at 75% compression
+// 2. In terminal window cd'd to image file directory: xxd -i figure_file.jpg > figure_file.jpg.h
+// 3. Put figure_file.jpg.h in manual_figures within Core folder
+// 4. Add #include "manual_figures/figure_file.h" here (not in InputRead.h)
+// 5. Find 'base64_encode' for helper function and example of html incorporation
+
+#include "manual_figures/F01_Fiji_import_coords.jpg.h"
+
 /******************************************************************************/
 InputRead::InputRead()
 {
@@ -67,32 +79,32 @@ InputRead::InputRead()
 	// fio_name
 
 	kwh_ref_fname.word = "reference_filename";
-	kwh_ref_fname.exam = "reference_volume.raw";
+	kwh_ref_fname.exam = "reference_volume.tif";
 	kwh_ref_fname.reqd = "yes";
 	kwh_ref_fname.pool = "fio_name";
-	kwh_ref_fname.hint = "### single raster file (raw) of same dimensions as the correlate_volume";
-	kwh_ref_fname.good = "name of raw image file (in working directory) or a full path";
+	kwh_ref_fname.hint = "### tif-stack in ImageJ/Fiji format of same dimensions as the correlate_volume";
+	kwh_ref_fname.good = "name of image file (in working directory) or a full path";
 	kwh_ref_fname.dflt = "none";
 	kwh_ref_fname.help.assign("   Specify the file containing the reference image volume.\n");
-	kwh_ref_fname.help.append("   Format as a single uncompressed raw data file with fixed-length (or no) header.\n");
-	kwh_ref_fname.help.append("   e.g. ImageJ Stack File -> Save As -> Raw Data.\n");
+	kwh_ref_fname.help.append("   Format as tif, npy, or raw with data in a single block using the ImageJ/Fiji voxel order convention.\n");
+	kwh_ref_fname.help.append("   Use the Voxel data block of keywords to describe raw data files; headers are read for tif and npy files.\n");
 	kwh_ref_fname.help.append("   Place the file in the current working directory or include path information.\n");
-	kwh_ref_fname.help.append("   Reference and Correlate files must have same dimensionality (header, wide, high, tall parameters).\n");
+	kwh_ref_fname.help.append("   Reference and Correlate files must have same dimensionality and voxel data type.\n");
 	kwh_ref_fname.form_type = "file_old";	// input form
 	manual.push_back(kwh_ref_fname);
 
 	kwh_cor_fname.word = "correlate_filename";
-	kwh_cor_fname.exam = "correlate_volume.raw";
+	kwh_cor_fname.exam = "correlate_volume.tif";
 	kwh_cor_fname.reqd = "yes";
 	kwh_cor_fname.pool = "fio_name";
-	kwh_cor_fname.hint = "### single raster file (raw) of same dimensions as the reference_volume";
-	kwh_cor_fname.good = "name of raw image file (in working directory) or a full path";
+	kwh_cor_fname.hint = "### tif-stack in ImageJ/Fiji format of same dimensions as the reference_volume";
+	kwh_cor_fname.good = "name of image file (in working directory) or a full path";
 	kwh_cor_fname.dflt = "none";
 	kwh_cor_fname.help.assign("   Specify the file containing the correlation image volume.\n");
-	kwh_cor_fname.help.append("   Format as a single uncompressed raw data file with fixed-length (or no) header.\n");
-	kwh_cor_fname.help.append("   e.g. ImageJ Stack File -> Save As -> Raw Data.\n");
+	kwh_cor_fname.help.append("   Format as tif, npy, or raw with data in a single block using the ImageJ/Fiji voxel order convention.\n");
+	kwh_cor_fname.help.append("   Use the Voxel data block of keywords to describe raw data files; headers are read for tif and npy files.\n");
 	kwh_cor_fname.help.append("   Place the file in the current working directory or include path information.\n");
-	kwh_cor_fname.help.append("   Reference and Correlate files must have same dimensionality (header, wide, high, tall parameters).\n");
+	kwh_cor_fname.help.append("   Reference and Correlate files must have same dimensionality and voxel data type.\n");
 	kwh_cor_fname.form_type = "file_old";	// input form
 	manual.push_back(kwh_cor_fname);
 
@@ -155,7 +167,7 @@ InputRead::InputRead()
 
 	kwh_vol_bit_depth.word = "vol_bit_depth";
 	kwh_vol_bit_depth.exam = "8";
-	kwh_vol_bit_depth.reqd = "yes";
+	kwh_vol_bit_depth.reqd = "if image format = raw";
 	kwh_vol_bit_depth.pool = "vox_data";
 	kwh_vol_bit_depth.hint = "### 8 or 16";
 	kwh_vol_bit_depth.good = limits_to_string(ok_bit_depth);
@@ -168,7 +180,7 @@ InputRead::InputRead()
 
 	kwh_vol_endian.word = "vol_endian";
 	kwh_vol_endian.exam = "little";
-	kwh_vol_endian.reqd = "If vol_bit_depth is not 8";
+	kwh_vol_endian.reqd = "if image format = raw & vol_bit_depth ≠ 8";
 	kwh_vol_endian.pool = "vox_data";
 	kwh_vol_endian.hint = "### little or big, ignored if vol_bit_depth is 8";
 	kwh_vol_endian.good = limits_to_string(ok_vol_endian);
@@ -184,7 +196,7 @@ InputRead::InputRead()
 
 	kwh_vol_hdr_lngth.word = "vol_hdr_lngth";
 	kwh_vol_hdr_lngth.exam = "0";
-	kwh_vol_hdr_lngth.reqd = "yes";
+	kwh_vol_hdr_lngth.reqd = "if image format = raw";
 	kwh_vol_hdr_lngth.pool = "vox_data";
 	kwh_vol_hdr_lngth.hint = "### fixed-length header size, may be zero";
 	kwh_vol_hdr_lngth.good = set_stream_str(vol_hdr_min, vol_hdr_max);
@@ -197,7 +209,7 @@ InputRead::InputRead()
 
 	kwh_vol_wide.word = "vol_wide";
 	kwh_vol_wide.exam = "4008";
-	kwh_vol_wide.reqd = "yes";
+	kwh_vol_wide.reqd = "if image format = raw";
 	kwh_vol_wide.pool = "vox_data";
 	kwh_vol_wide.hint = "### width in pixels of each slice";
 	kwh_vol_wide.good = set_stream_str(vol_dim_min, vol_dim_max);
@@ -210,7 +222,7 @@ InputRead::InputRead()
 
 	kwh_vol_high.word = "vol_high";
 	kwh_vol_high.exam = "2670";
-	kwh_vol_high.reqd = "yes";
+	kwh_vol_high.reqd = "if image format = raw";
 	kwh_vol_high.pool = "vox_data";
 	kwh_vol_high.hint = "### height in pixels of each slice";
 	kwh_vol_high.good = set_stream_str(vol_dim_min, vol_dim_max);
@@ -223,7 +235,7 @@ InputRead::InputRead()
 
 	kwh_vol_tall.word = "vol_tall";
 	kwh_vol_tall.exam = "4016";
-	kwh_vol_tall.reqd = "yes";
+	kwh_vol_tall.reqd = "if image format = raw";
 	kwh_vol_tall.pool = "vox_data";
 	kwh_vol_tall.hint = "### number of slices in the stack";
 	kwh_vol_tall.good = set_stream_str(vol_dim_min, vol_dim_max);
@@ -523,7 +535,7 @@ int InputRead::input_file_read(RunControl *run)
 	if (run->num_points_to_process == 0) {
 		std::cout << "Process all points in cloud"  << std::endl;
 	} else {
-		std::cout << "Number of points to process: " << run->num_points_to_process << std::endl;
+		std::cout << "Number of points to process: " << run->num_points_to_process << std::endl << std::endl;
 	}
 	
 
@@ -531,7 +543,7 @@ int InputRead::input_file_read(RunControl *run)
 
 	/*************************/
 	// original .raw file parse code
-
+	/*
 	// for .raw
 	uint64_t expected_vol_file_size, file_size;
 
@@ -560,7 +572,7 @@ int InputRead::input_file_read(RunControl *run)
 		std::cout << "-> correlate file not the expected length, check file and vol_ keywords" << std::endl;
 		return 0;
 	}       	
-
+	*/
 	// (end) original .raw file parse code
 	/*************************/
 
@@ -568,7 +580,6 @@ int InputRead::input_file_read(RunControl *run)
 	/*************************/
 	// new .npy, .tif, .raw file parse code
 
-	/*
 	// processing .raw and .npy files
 	// test for .npy ref and cor files first, check that headers match, then parse header for vol_ content
 	// using the following .npy file convention:
@@ -605,9 +616,9 @@ int InputRead::input_file_read(RunControl *run)
 	npy_header nh_ref, nh_cor;
 
 	// for .tif and .npy
-	std::string big = "big";
 	std::string little = "little";
-
+	std::string big = "big";
+	
 	// for .raw
 	uint64_t expected_vol_file_size, file_size;
 
@@ -625,16 +636,18 @@ int InputRead::input_file_read(RunControl *run)
 				return 0;
 			} else {std::cout << ".tif correlate file good" << std::endl;}
 
-			if (!sameVoxelFormat(ref_info, cor_info, &why)) {
+			if (sameVoxelFormat(ref_info, cor_info, &why)) {
+				std::cout << "reference and correlate voxel formats match" << std::endl;			
+			} else {
 				std::cout << "reference and correlate files differ: " << why << std::endl;
 				return 0;
-			} else {std::cout << "ref and cor match" << std::endl;}
+			}
 
-			// since they match load from ref_info, except for ref_hdr_lngth and cor_hdr_lngth
+			// pull from ref except for ref_hdr_lngth and cor_hdr_lngth
 			run->vol_bit_depth = 8*ref_info.bytesPerVoxel;
 			run->vol_endian = (ref_info.bigEndian) ? big : little;
 
-			run->vol_hdr_lngth = ref_info.offset;		// for now use ref, replace with ref/cor specific in vox read
+			run->vol_hdr_lngth = ref_info.offset;	// load gerneric hdr_lngth for now, becoming an input path for .raw files
 			run->ref_hdr_lngth = ref_info.offset;
 			run->cor_hdr_lngth = cor_info.offset;
 
@@ -658,19 +671,18 @@ int InputRead::input_file_read(RunControl *run)
 				return 0;
 			} else {std::cout << ".npy correlate file good" << std::endl;}
 
-			if ((nh_ref.bit == nh_cor.bit) && (nh_ref.isBigEndian == nh_cor.isBigEndian) 
-				&& (nh_ref.shape0 = nh_cor.shape0) && (nh_ref.shape1 == nh_cor.shape1) && (nh_ref.shape2 == nh_cor.shape2)) {
-				std::cout << "ref and cor match" << std::endl;
+			if (same_npy_layout(nh_ref, nh_cor)) {
+				std::cout << "reference and correlate voxel formats match" << std::endl;
 			} else {
 				std::cout << "reference and correlate voxel formats differ" << std::endl;
 				return 0;
 			}
 
-			// since they match load from ref_info, except for ref_hdr_lngth and cor_hdr_lngth
+			// pull from ref except for ref_hdr_lngth and cor_hdr_lngth
 			run->vol_bit_depth = nh_ref.bit;
 			run->vol_endian = (nh_ref.isBigEndian) ? big : little;
 
-			run->vol_hdr_lngth = nh_ref.data_offset;		// for now use ref, replace with ref/cor specific in vox read
+			run->vol_hdr_lngth = nh_ref.data_offset;	// load gerneric hdr_lngth for now, becoming an input path for .raw files
 			run->ref_hdr_lngth = nh_ref.data_offset;
 			run->cor_hdr_lngth = nh_cor.data_offset;
 
@@ -690,10 +702,16 @@ int InputRead::input_file_read(RunControl *run)
 			std::cout << "processing image volumes as .raw files" << std::endl;
 			run->vol_bit_depth = vol_bit_depth_def;
 			if(parse_line_vec_val(kwh_vol_bit_depth, ok_bit_depth, run->vol_bit_depth, true) != input_line_ok ) return 0;
+			//run->vol_endian = (Endian_Type)vol_endian_def;
+			run->vol_endian = little;
 			if(run->vol_bit_depth == ok_bit_depth[1]) {		// [1] is 16 in .h enum, read the conditional endian keyword
 				if(parse_line_vec_val(kwh_vol_endian, ok_vol_endian, run->vol_endian, true) != input_line_ok ) return 0;
 			}
+
 			if(parse_line_min_max(kwh_vol_hdr_lngth, vol_hdr_min, vol_hdr_max, run->vol_hdr_lngth, true) != input_line_ok ) return 0;
+			run->ref_hdr_lngth = run->vol_hdr_lngth;
+			run->cor_hdr_lngth = run->vol_hdr_lngth;	// enforce same hdr length (often zero) for .raw files
+
 			if(parse_line_min_max(kwh_vol_wide, vol_dim_min, vol_dim_max, run->vol_wide, true) != input_line_ok ) return 0;
 			if(parse_line_min_max(kwh_vol_high, vol_dim_min, vol_dim_max, run->vol_high, true) != input_line_ok ) return 0;
 			if(parse_line_min_max(kwh_vol_tall, vol_dim_min, vol_dim_max, run->vol_tall, true) != input_line_ok ) return 0;
@@ -704,12 +722,12 @@ int InputRead::input_file_read(RunControl *run)
 
 			file_size = (uint64_t) ref_file_length;
 			if (file_size != expected_vol_file_size) {
-				std::cout << "-> reference file not the expected length, check file and vol_ keywords" << std::endl;
+				std::cout << "-> reference file not expected length, check file path/name and keywords in Voxel data group" << std::endl;
 				return 0;
 			}
  			file_size = (uint64_t) cor_file_length;
 			if (file_size != expected_vol_file_size) {
-				std::cout << "-> correlate file not the expected length, check file and vol_ keywords" << std::endl;
+				std::cout << "-> correlate file not expected length, check file path/name and keywords in Voxel data group" << std::endl;
 				return 0;
 			}       	
 			break;
@@ -726,12 +744,12 @@ int InputRead::input_file_read(RunControl *run)
 	std::cout << std::endl;
 	std::cout << "run->vol_bit_depth = " << run->vol_bit_depth << std::endl;
 	std::cout << "run->vol_endian = " << run->vol_endian << std::endl;
-	std::cout << "run->vol_hdr_lngth = " << run->vol_hdr_lngth << std::endl;
+	std::cout << "run->ref_hdr_lngth = " << run->ref_hdr_lngth << std::endl;
+	std::cout << "run->cor_hdr_lngth = " << run->cor_hdr_lngth << std::endl;
 	std::cout << "run->vol_wide = " << run->vol_wide << std::endl;
 	std::cout << "run->vol_high = " << run->vol_high << std::endl;
 	std::cout << "run->vol_tall = " << run->vol_tall << std::endl;			
 
-	*/
 	// (end) new .npy, .tif, .raw file parse code
 	/*************************/
 
@@ -1730,8 +1748,8 @@ struct ManualPool {
 
 // Group order and descriptions for the HTML manual (same order as the text manual).
 const ManualPool manual_pools[] = {
-	{"fio_name", "File names",          "Names of existing files and files created during a run."},
-	{"vox_data", "Voxel data",          "Description of the voxel data files that are targeted for analysis."},
+	{"fio_name", "File names",          "Paths/names of existing files and files created during a run."},
+	{"vox_data", "Voxel data",          "Description of the voxel data files, REQUIRED ONLY IF FORMAT IS RAW."},
 	{"sub_vols", "Subvolumes",          "Description of the subvolumes created for the template matching process."},
 	{"opt_mthd", "Optimization method", "REQUIRED parameters for the default optimization (template matching) process."},
 	{"opt_tune", "Optimization tuning", "OPTIONAL parameters for tuning and refining the template matching process."}
@@ -2131,6 +2149,39 @@ std::string InputRead::help_to_html(const std::string &help, const std::string &
 	return out.str();
 }
 /******************************************************************************/
+// Encode a block of bytes as a base64 string.
+std::string base64_encode(const unsigned char* data, std::size_t n)
+{
+    static const char tbl[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    std::string out;
+    out.reserve(((n + 2) / 3) * 4);
+
+    std::size_t i = 0;
+    for (; i + 2 < n; i += 3) {                      // full 3-byte groups
+        unsigned v = (unsigned(data[i]) << 16)
+                   | (unsigned(data[i + 1]) << 8)
+                   |  unsigned(data[i + 2]);
+        out += tbl[(v >> 18) & 63];
+        out += tbl[(v >> 12) & 63];
+        out += tbl[(v >> 6) & 63];
+        out += tbl[v & 63];
+    }
+
+    if (i < n) {                                     // 1 or 2 leftover bytes
+        bool two = (i + 1 < n);
+        unsigned v = unsigned(data[i]) << 16;
+        if (two) v |= unsigned(data[i + 1]) << 8;
+        out += tbl[(v >> 18) & 63];
+        out += tbl[(v >> 12) & 63];
+        out += two ? tbl[(v >> 6) & 63] : '=';
+        out += '=';
+    }
+
+    return out;
+}
+/******************************************************************************/
 // Read a file and return its contents as a base64 string ("" if the file can't be opened).
 std::string base64_file(const std::string& path)
 {
@@ -2139,32 +2190,11 @@ std::string base64_file(const std::string& path)
         std::cerr << "Warning: cannot open image " << path << "\n";
         return "";
     }
+
     std::vector<unsigned char> data((std::istreambuf_iterator<char>(in)),
                                      std::istreambuf_iterator<char>());
 
-    static const char tbl[] =
-        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    std::string out;
-    out.reserve(((data.size() + 2) / 3) * 4);
-
-    size_t i = 0;
-    for (; i + 2 < data.size(); i += 3) {          // full 3-byte groups
-        unsigned v = (data[i] << 16) | (data[i + 1] << 8) | data[i + 2];
-        out += tbl[(v >> 18) & 63];
-        out += tbl[(v >> 12) & 63];
-        out += tbl[(v >> 6) & 63];
-        out += tbl[v & 63];
-    }
-    if (i < data.size()) {                           // 1 or 2 leftover bytes
-        unsigned v = data[i] << 16;
-        bool two = (i + 1 < data.size());
-        if (two) v |= data[i + 1] << 8;
-        out += tbl[(v >> 18) & 63];
-        out += tbl[(v >> 12) & 63];
-        out += two ? tbl[(v >> 6) & 63] : '=';
-        out += '=';
-    }
-    return out;
+    return base64_encode(data.data(), data.size());
 }
 /******************************************************************************/
 int InputRead::print_manual_html(std::ofstream &file)
@@ -2330,7 +2360,7 @@ int InputRead::print_manual_html(std::ofstream &file)
 			even if they appear as normal folders on your computer. If your data lives in one of these places, copy it to a local drive before starting a run.
 			</p>
 
-			<h3>Image data format</h3>
+			<h3>Image data formats</h3>
 
 			<p>
 			The combination of large image volumes and I/O-based versus DRAM-based data access leads to preferred data storage formats. 
@@ -2346,31 +2376,58 @@ int InputRead::print_manual_html(std::ofstream &file)
 
 			// table format is not as good when tucked into the R"html()html" pair, seperated out into traditional style
 	        "<table class=\"grid\">\n<tr><th>Format</th><th>Description</th></tr>\n"
-	        "<tr><td><code>.raw</code></td><td>Headerless or fixed-length header files with user-supplied voxel space dimensions</td></tr>\n"
-	        "<tr><td><code>.npy</code></td><td>NumPy multidimensional arrays with header-supplied voxel space dimensions</td></tr>\n"
 	        "<tr><td><code>.tif</code></td><td>Multi-image voxel data storage with voxel space dimensions in tif header format</td></tr>\n"
+	        "<tr><td><code>.npy</code></td><td>NumPy multidimensional arrays with header-supplied voxel space dimensions</td></tr>\n"
+	        "<tr><td><code>.raw</code></td><td>Headerless or fixed-length header files with user-supplied voxel space dimensions</td></tr>\n"
 	        "</table>\n";
 
-//	file << "<figure>\n"
-//	        "<img src=\"png_test_1.png\" alt=\"Example raw file import in ImageJ/Fiji\" width=\"300\">\n"
-//	        "<figcaption>Figure 1. Example raw file import in ImageJ/Fiji.</figcaption>\n"
-//	        "</figure>\n";
+	file << R"html(
+			<p>
+			Reference and correlate files in npy and tif formats are autodetected and header information is used for reading voxel data.
+			Files in raw format require specification of the 
+			)html";
+	file << "<a href=\"#grp-" << manual_pools[1].id << "\">" << manual_pools[1].title << "</a>\n";	// Voxel data navigation bar link
+	file <<	R"html(
+			keywords. All formats require a common method of organizing the voxel data into a single linear string of numbers. 
+			The organization method implies a 3D coordinate system that defines the basis for DVC analysis. 
+			Since much of DVC processing uses tomography for image generation, and those results are often organized as planar slices
+			through a sample, a logical data organization and coordinate system convention is the stack approach of ImageJ/Fiji. 
+			</p>
+			)html";
 
+	file << R"html(
+			<h3>Coordinate system orientation</h3>
+
+			<p>
+			The <i>dvc</i> code manages reading raw image data in the same way as ImageJ/Fiji, by manual specification of voxel type 
+			and organization (Figure 1). Data is read from disc as a series of individual images forming a stack. A slice is read row-by-row, 
+			starting at the top. A coordinate system is defined naturally with an origin at the upper-left corner of the first slice: 
+			(0,0,0) is the first voxel in the image data file. In the slice-view a right-hand coordinate system has a horizontal x-axis, 
+			a vertical y-axis (positive downward), and a z-axis that looks into the stack from the first slice, represented as the position of 
+			the slice-selection slider. All DVC-related information (location of measurement points, displacement vectors, strain tensors) shares 
+			this coordinate system. 
+			</p>
+			)html";
+
+	//#include "manual_figures/F01_Fiji_import_coords.jpg.h"
 	file << "<figure>\n"
-	        "<img src=\"data:image/jpeg;base64," << base64_file("/Users/Brian/Desktop/dvc_strain_test/lava/manual_images/import_raw_scan_slices.jpg") << "\" "
-	        "alt=\"ImageJ/Fiji import of downsampled lava data set with slices in top-to-bottom scan order.\" width=\"700\">\n"
+	        "<img src=\"data:image/jpeg;base64,"
+	     << base64_encode(F01_Fiji_import_coords_jpg, F01_Fiji_import_coords_jpg_len) << "\" "
+	        "alt=\"ImageJ/Fiji import of downsampled lava data set with slices in top-to-bottom scan order\" width=\"600\">\n"
 	        "<figcaption>Figure 1. ImageJ/Fiji import of downsampled lava data set with slices in top-to-bottom scan order.</figcaption>\n"
 	        "</figure>\n";
 
-	file << 
-			R"html(
+	file << R"html(
 			<p>
-			A common practice with individual tif files (or other formats) is importing as a stack in ImageJ/Fiji (or similar) then 
-			exporting as a raw file. Including the slice dimensions (x,y) and number of slices (z) in the raw file name is useful; these become 
-			vol_wide, vol_high, and vol_tall within the dvc_input file. We are currently working to support .npy and .tif files to alleviate
-			the need to track image data storage details. 
+			The strict correspondance between voxel data storage and coordinate system also means that image data files must be created 
+			using the same convention. The best way to confirm proper data organization is to simply use ImageJ/Fiji to save files when possible, 
+			or at least to verify the reading of files generated elsewhere. There is no need to maintain "scan order" slices, 
+			it is often convenient to reslice <i>in situ</i> volumes into a more intuitive orientation, but then coordinate orientations must 
+			be adjusted as well. 
 			</p>
+			)html";
 
+	file << R"html(
 			<h3>The command line</h3>
 
 			<p>
@@ -2629,6 +2686,22 @@ std::string form_json_num(bool has, double d)
 	return s.str();
 }
 
+// Keyword groups the input form can switch off as a whole. The group starts
+// switched off: its rows are grayed out and its keywords are written commented
+// out (# keyword ...), so dvc ignores them. Checking the box restores the group
+// to normal (required / conditional / optional rules apply again).
+// Add a line here to give another group the same behavior.
+struct FormGroupSwitch {
+	const char *id;		// pool id, as in manual_pools
+	const char *label;	// checkbox label at the top of the group
+	const char *note;	// short explanation shown next to the checkbox
+};
+const FormGroupSwitch form_group_switches[] = {
+	{"vox_data", "voxel data files are raw",
+	 "Leave unchecked for .tif and .npy files: dvc reads bit depth, byte order, header length and dimensions from the file headers."}
+};
+const int num_form_group_switches = sizeof(form_group_switches) / sizeof(form_group_switches[0]);
+
 const char *form_css = R"FORM(
 :root{--bg:#f6f7f9;--card:#fff;--fg:#1d2327;--mut:#5f6b76;--line:#dde3e8;--acc:#1f5f99;--err:#c62828;--ok:#1b7a3d;--req:#1b7a3d;--cond:#a15c00;--code:#eef2f5}
 @media (prefers-color-scheme:dark){:root{--bg:#15191c;--card:#1c2226;--fg:#e3e8ec;--mut:#9aa6b0;--line:#2c343a;--acc:#7db4e6;--err:#ff6b6b;--ok:#5cc48a;--req:#5cc48a;--cond:#e0a454;--code:#232b31}}
@@ -2649,6 +2722,10 @@ fieldset{background:var(--card);border:1px solid var(--line);border-radius:8px;m
 legend{font-weight:600;padding:0 6px}
 legend code{font-weight:400;margin-left:6px}
 .gdesc{color:var(--mut);font-size:12px;margin:0 0 4px}
+.gswitch{display:flex;gap:8px;align-items:flex-start;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:7px 10px;margin:4px 0 6px}
+.gswitch label{font-weight:600;cursor:pointer}
+.gswitch input{margin:3px 0 0}
+.gswitch .small{font-weight:400;display:block}
 .row{display:grid;grid-template-columns:22px 200px minmax(0,1fr);gap:3px 10px;align-items:start;padding:8px 0;border-top:1px solid var(--line);scroll-margin-top:80px}
 .row label.kw{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:13px;padding-top:5px;word-break:break-all}
 .row .sub2{grid-column:3;color:var(--mut);font-size:12px}
@@ -2688,6 +2765,12 @@ function defs(k){return k.n>1||k.type!=='file_old'&&k.type!=='file_new'?k.exam.t
 S.pools.forEach(p=>{
   const ks=KW.filter(k=>k.pool===p.id); if(!ks.length) return;
   const fs=el('fieldset',{},[el('legend',{},[document.createTextNode(p.title),el('code',{text:p.id})]),el('p',{class:'gdesc',text:p.desc})]);
+  if(p.sw){ // group switch: unchecked = whole group grayed out and written commented out
+    const cb=el('input',{type:'checkbox',id:'grp_'+p.id});
+    const lab=el('label',{for:'grp_'+p.id,text:p.sw});
+    if(p.swNote) lab.appendChild(el('span',{class:'small',text:p.swNote}));
+    fs.appendChild(el('div',{class:'gswitch'},[cb,lab]));
+  }
   ks.forEach(k=>{
     const row=el('div',{class:'row',id:'kw-'+k.word});
     if(k.mode==='opt'){const cb=el('input',{type:'checkbox',id:'on_'+k.word,title:'Include this optional keyword'});row.appendChild(cb);}
@@ -2715,7 +2798,8 @@ S.pools.forEach(p=>{
 
 function vals(k){const v=[];for(let i=0;i<k.n;i++)v.push($('v_'+k.word+'_'+i).value.trim());return v;}
 function condMet(k){if(!k.condK)return true;const c=by[k.condK];if(!c||!active(c))return false;return k.condV.includes(vals(c)[0]);}
-function active(k){if(k.mode==='opt')return $('on_'+k.word).checked;if(k.mode==='cond')return condMet(k);return true;}
+function groupOn(k){const g=$('grp_'+k.pool);return !g||g.checked;}
+function active(k){if(!groupOn(k))return false;if(k.mode==='opt')return $('on_'+k.word).checked;if(k.mode==='cond')return condMet(k);return true;}
 
 const reInt=/^[+-]?\d+$/, reReal=/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 function validate(k){
@@ -2730,8 +2814,9 @@ function validate(k){
     if(!bad&&(k.type==='int'||k.type==='real')){const x=parseFloat(s);
       if(k.min!==null&&x<k.min){bad=true;errs.push('must be ≥ '+k.min);}
       if(k.max!==null&&x>k.max){bad=true;errs.push('must be ≤ '+k.max);}
-      const lk=k.lim[i]&&by[k.lim[i]];
-      if(lk){const lv=parseFloat(vals(lk)[0]);if(isFinite(lv)&&Math.abs(x)>Math.abs(lv)){bad=true;errs.push(['x','y','z'][i]+' must be within ±'+k.lim[i]+' ('+lv+')');}}}
+      // limit check is skipped when the limit keyword is switched off (e.g. .tif/.npy volumes)
+      const lk=k.lim[i]?by[k.lim[i]]:null;
+      if(lk&&active(lk)){const lv=parseFloat(vals(lk)[0]);if(isFinite(lv)&&Math.abs(x)>Math.abs(lv)){bad=true;errs.push(['x','y','z'][i]+' must be within ±'+k.lim[i]+' ('+lv+')');}}}
     inp.classList.toggle('bad',bad);});
   return [...new Set(errs)];
 }
@@ -2742,8 +2827,11 @@ function build(){
   S.pools.forEach(p=>{
     L.push('###','###\t Keywords in group '+p.id,'###','');
     KW.filter(k=>k.pool===p.id).forEach(k=>{
-      const on=active(k), row=$('kw-'+k.word);
+      const on=active(k), row=$('kw-'+k.word), gon=groupOn(k);
       row.classList.toggle('off',!on);
+      for(let i=0;i<k.n;i++)$('v_'+k.word+'_'+i).disabled=!gon;
+      if(k.mode==='opt')$('on_'+k.word).disabled=!gon;
+      row.querySelectorAll('button').forEach(b=>b.disabled=!gon);
       let errs=[]; if(on) errs=validate(k); else for(let i=0;i<k.n;i++)$('v_'+k.word+'_'+i).classList.remove('bad');
       $('err_'+k.word).textContent=errs.join('; ');
       if(errs.length){nErr++;if(!first)first=row;}
@@ -2770,7 +2858,7 @@ $('save').onclick=()=>{update();
   a.href=URL.createObjectURL(new Blob([last.text],{type:'text/plain'}));
   document.body.appendChild(a);a.click();setTimeout(()=>{URL.revokeObjectURL(a.href);a.remove();},500);};
 $('copy').onclick=()=>{update();navigator.clipboard.writeText(last.text).then(()=>{$('copy').textContent='Copied';setTimeout(()=>$('copy').textContent='Copy text',1200);});};
-$('reset').onclick=()=>{KW.forEach(k=>{const d=defs(k);for(let i=0;i<k.n;i++){const e=$('v_'+k.word+'_'+i);e.value=(k.type==='choice'&&!k.opts.includes(d[i]))?k.opts[0]:(d[i]||'');}if(k.mode==='opt')$('on_'+k.word).checked=false;});$('loadmsg').textContent='';update();};
+$('reset').onclick=()=>{KW.forEach(k=>{const d=defs(k);for(let i=0;i<k.n;i++){const e=$('v_'+k.word+'_'+i);e.value=(k.type==='choice'&&!k.opts.includes(d[i]))?k.opts[0]:(d[i]||'');}if(k.mode==='opt')$('on_'+k.word).checked=false;});S.pools.forEach(p=>{if(p.sw)$('grp_'+p.id).checked=false;});$('loadmsg').textContent='';update();};
 
 // ---------- load an existing dvc_input file ----------
 function loadText(txt){
@@ -2791,6 +2879,7 @@ function loadText(txt){
     if(k.mode==='opt')$('on_'+k.word).checked=!com;
     if(!com)seen.add(k.word);
   });
+  S.pools.forEach(p=>{if(p.sw)$('grp_'+p.id).checked=KW.some(k=>k.pool===p.id&&seen.has(k.word));});
   update();
   const miss=KW.filter(k=>k.mode!=='opt'&&active(k)&&!seen.has(k.word)).map(k=>k.word);
   let m='File loaded.';if(unknown.length)m+=' Not recognized: '+unknown.join(', ')+'.';if(miss.length)m+=' Missing from file (example values shown): '+miss.join(', ')+'.';
@@ -2821,7 +2910,12 @@ int InputRead::print_input_form_html(std::ofstream &file)
 		if (p) js << ",";
 		js << "{\"id\":" << form_json_str(manual_pools[p].id)
 		   << ",\"title\":" << form_json_str(manual_pools[p].title)
-		   << ",\"desc\":" << form_json_str(manual_pools[p].desc) << "}";
+		   << ",\"desc\":" << form_json_str(manual_pools[p].desc);
+		for (int g = 0; g < num_form_group_switches; g++)
+			if (std::string(form_group_switches[g].id) == manual_pools[p].id)
+				js << ",\"sw\":" << form_json_str(form_group_switches[g].label)
+				   << ",\"swNote\":" << form_json_str(form_group_switches[g].note);
+		js << "}";
 	}
 	js << "],\"keywords\":[";
 	bool first = true;
@@ -2880,8 +2974,8 @@ int InputRead::print_input_form_html(std::ofstream &file)
 	        "<button type=\"button\" id=\"copy\">Copy text</button></div>"
 	        "<div class=\"bar\" style=\"margin-top:8px\"><label class=\"small\"><input type=\"checkbox\" id=\"crlf\"> Windows line endings (CRLF)</label></div>"
 	        "<p id=\"status\"></p><pre id=\"preview\"></pre>"
-	        "<div class=\"small\">Optional keywords left unchecked, and conditional keywords that are not needed, "
-	        "are written with a leading <code>#</code> so dvc ignores them.</div>"
+	        "<div class=\"small\">Optional keywords left unchecked, conditional keywords that are not needed, "
+	        "and keywords in switched-off groups are written with a leading <code>#</code> so dvc ignores them.</div>"
 	        "</div></aside>\n</main>\n"
 	        "<script type=\"application/json\" id=\"spec\">" << js.str() << "</script>\n"
 	        "<script>" << form_js << "</script>\n</body>\n</html>\n";

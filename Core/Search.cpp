@@ -233,7 +233,7 @@ void Search::search_pt_setup(Point srch_pt, std::vector<ResultRecord> &neigh_res
 	// interpoaltion taps are done here for each search point to fill the ref_subvol vector
 
 	interp_ref->center_on(srch_pt);
-	interp_ref->kernels(rc->ref_fname, vox_box, bytes_per, rc->vol_endian, rc->vol_hdr_lngth);
+	interp_ref->kernels(rc->ref_fname, vox_box, bytes_per, rc->vol_endian, (unsigned int)rc->ref_hdr_lngth);
 
 	if (rc->int_typ == trilinear) {
 		interp_ref->tri_lin(fcld->stable->ptvect, fcld->stable->bbox(), ref_subvol);
@@ -258,7 +258,7 @@ void Search::search_pt_setup(Point srch_pt, std::vector<ResultRecord> &neigh_res
 	interp_tar->center_on(offset_pt);
 
 	// this covers tri_lin/tri_cub_leK and partially grenerates tri_bspline
-	interp_tar->kernels(rc->cor_fname, vox_box, bytes_per, rc->vol_endian, (unsigned int)rc->vol_hdr_lngth);
+	interp_tar->kernels(rc->cor_fname, vox_box, bytes_per, rc->vol_endian, (unsigned int)rc->cor_hdr_lngth);
 
 	// this completes kernel development when tri_bspline options are active
 	if (rc->bspline == true) {

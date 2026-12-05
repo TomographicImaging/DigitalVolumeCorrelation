@@ -634,7 +634,8 @@ void Interpolate::print_kernel_times()
 }
 
 /******************************************************************************/
-// e.g. interp->kernels(rc->ref_fname, vox_box, bytes_per, rc->vol_endian, rc->vol_hdr_lngth);
+// e.g. interp->kernels(rc->ref_fname, vox_box, bytes_per, rc->vol_endian, rc->ref_hdr_lngth);
+// e.g. interp->kernels(rc->cor_fname, vox_box, bytes_per, rc->vol_endian, rc->cor_hdr_lngth);
 
 void Interpolate::kernels(std::string voxfname, BoundBox *vox_box, int bytes_per, std::string endian, unsigned int offset)
 

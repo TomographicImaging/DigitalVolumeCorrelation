@@ -106,14 +106,13 @@ struct RunControl
 
 	int vol_bit_depth;
 	std::string vol_endian;
-	int vol_hdr_lngth;
+	int vol_hdr_lngth;		// used for .raw input, copied into ref_hdr_lngth and cor_hdr_lngth
 	int vol_wide;
 	int vol_high;
 	int vol_tall;
 
-	// changing to seperate hdr lengths fof ref and cor, happens with some .tif files
-	// stored for now, not yet used
-	int ref_hdr_lngth, cor_hdr_lngth;		// use uint64_t for the read offset math to support larger files
+	// seperate hdr lengths for ref and cor, a possibility with otherwise equivalent .tif and .npy filesfiles
+	int ref_hdr_lngth, cor_hdr_lngth;	
 
 	std::string subvol_geom;
 	int subvol_size;

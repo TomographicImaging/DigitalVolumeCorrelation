@@ -32,7 +32,6 @@ Author(s): Brian Bay (OSU)
 #include <cstdlib>
 #include <ctime>
 #include <cstdint>
-#include <iterator>
 
 // for new point cloud read code
 #include <cerrno>
@@ -45,9 +44,12 @@ Author(s): Brian Bay (OSU)
 #include <iosfwd>
 #include <istream>
 
+// for includig figures in the manual
+#include <iterator>
+
 // for volume data file identification
-//#pragma once
-//#include <cstring>
+#pragma once
+#include <cstring>
 
 // adjust Makefile if changes made here
 #include "Point.h"
@@ -447,12 +449,12 @@ bool field_to_double(const std::string& s, double& v); // whole field must be a 
 // #include <cstring>
 // #include <fstream>
 // #include <string>
-/*
+
 enum class VolumeFormat {
     Unreadable,  // missing, unreadable, or shorter than 8 bytes
     Unknown,     // no recognised signature (raw data, or another format)
     Npy,         // NumPy .npy
-    Tiff,        // classic TIFF, either byte order
+    Tif,        // classic TIFF, either byte order
     BigTiff      // BigTIFF (64-bit offsets), either byte order
 };
 
@@ -467,7 +469,7 @@ inline VolumeFormat detectVolumeFormat(const std::string& path) {
     const bool mm = (b[0] == 'M' && b[1] == 'M');
     if (ii || mm) {
         const unsigned version = ii ? (b[2] | (b[3] << 8)) : ((b[2] << 8) | b[3]);
-        if (version == 42) return VolumeFormat::Tiff;
+        if (version == 42) return VolumeFormat::Tif;
         if (version == 43) return VolumeFormat::BigTiff;
     }
     return VolumeFormat::Unknown;
@@ -478,12 +480,12 @@ inline const char* volumeFormatName(VolumeFormat fmt) {
         case VolumeFormat::Unreadable: return "unreadable";
         case VolumeFormat::Unknown:    return "unknown (raw?)";
         case VolumeFormat::Npy:        return "npy";
-        case VolumeFormat::Tiff:       return "tiff";
+        case VolumeFormat::Tif:       return "tif";
         case VolumeFormat::BigTiff:    return "bigtiff";
     }
     return "?";
 }
-*/
+
 /******************************************************************************/
 
 #endif
