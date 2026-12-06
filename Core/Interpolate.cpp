@@ -86,6 +86,12 @@ void Interpolate::init(const BoundBox *region, double frame, int bspline_order)
 	// single block allocated for the kernels
 	kern_4d = new Matrix_4d(est_box->iwide(), est_box->ihigh(), est_box->itall());
 
+	bsp_nx = est_box->iwide();
+	bsp_ny = est_box->ihigh();
+	bsp_nz = est_box->itall();
+	if (bspline_order != 0)
+		bsp_coeffs.assign((size_t)bsp_nx * bsp_ny * bsp_nz, 0.0);
+
 	bsp_order = 0;
 	bsp_halo_reserved = (bspline_order == 0) ? 0 : (bspline_order + 1) / 2;
 	bsp_gain = 1.0;
@@ -399,7 +405,7 @@ void Interpolate::kernels_bspline()
 	for (int ic = 0; ic < nx; ic++)
 		for (int ir = 0; ir < ny; ir++)
 			for (int is = 0; is < nz; is++)
-				kern_4d->set_bsp(ic, ir, is, kern_4d->get(ic, ir, is, 0));
+				set_bsp(ic, ir, is, kern_4d->get(ic, ir, is, 0));
 
 #pragma omp parallel
 	{
@@ -411,9 +417,9 @@ void Interpolate::kernels_bspline()
 			for (int is = 0; is < nz; is++)
 			{
 				line.resize(nx);
-				for (int ic = 0; ic < nx; ic++) line[ic] = kern_4d->get_bsp(ic, ir, is);
+				for (int ic = 0; ic < nx; ic++) line[ic] = get_bsp(ic, ir, is);
 				bspline_filter_1d(line);
-				for (int ic = 0; ic < nx; ic++) kern_4d->set_bsp(ic, ir, is, line[ic]);
+				for (int ic = 0; ic < nx; ic++) set_bsp(ic, ir, is, line[ic]);
 			}
 
 		// y-axis lines
@@ -422,9 +428,9 @@ void Interpolate::kernels_bspline()
 			for (int is = 0; is < nz; is++)
 			{
 				line.resize(ny);
-				for (int ir = 0; ir < ny; ir++) line[ir] = kern_4d->get_bsp(ic, ir, is);
+				for (int ir = 0; ir < ny; ir++) line[ir] = get_bsp(ic, ir, is);
 				bspline_filter_1d(line);
-				for (int ir = 0; ir < ny; ir++) kern_4d->set_bsp(ic, ir, is, line[ir]);
+				for (int ir = 0; ir < ny; ir++) set_bsp(ic, ir, is, line[ir]);
 			}
 
 		// z-axis lines
@@ -433,9 +439,9 @@ void Interpolate::kernels_bspline()
 			for (int ir = 0; ir < ny; ir++)
 			{
 				line.resize(nz);
-				for (int is = 0; is < nz; is++) line[is] = kern_4d->get_bsp(ic, ir, is);
+				for (int is = 0; is < nz; is++) line[is] = get_bsp(ic, ir, is);
 				bspline_filter_1d(line);
-				for (int is = 0; is < nz; is++) kern_4d->set_bsp(ic, ir, is, line[is]);
+				for (int is = 0; is < nz; is++) set_bsp(ic, ir, is, line[is]);
 			}
 	}
 
@@ -506,8 +512,7 @@ void Interpolate::tri_bspline(const std::vector<Point> &pts, const BoundBox *bbo
 					for (int tx = 0; tx < ntap; tx++)
 					{
 						int ox = tx - half_lo;
-
-						val += wx[tx] * wyz * kern_4d->get_bsp(cx + ox, cy + oy, cz + oz);
+						val += wx[tx] * wyz * get_bsp(cx + ox, cy + oy, cz + oz);
 					}
 				}
 			}
@@ -597,7 +602,7 @@ void Interpolate::tri_bspline_grad(const std::vector<Point> &pts, const BoundBox
 					{
 						int ox = tx - half_lo;
 
-						double c = kern_4d->get_bsp(cx + ox, cy + oy, cz + oz);
+						double c = get_bsp(cx + ox, cy + oy, cz + oz);
 
 						val += wx[tx] * wy[ty] * wz[tz] * c;
 						gx  += dwx[tx] * wy[ty] * wz[tz] * c;

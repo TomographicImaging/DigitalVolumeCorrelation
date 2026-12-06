@@ -5,6 +5,8 @@
 #include "Matrix_4d.h"
 #include "test_utils.h"
 
+// removed after restructuring of Matrix_4d to replocate the bspline coefficient
+/* 
 void test_matrix_4d_bspline() {
     Matrix_4d mat(5, 5, 5);
 
@@ -22,6 +24,7 @@ void test_matrix_4d_bspline() {
     mat.set_bsp(4, 4, 4, 999.99);
     ASSERT_NEAR(mat.get_bsp(4, 4, 4), 999.99, 1e-12);
 }
+*/
 
 void test_bspline_construction_and_validation() {
     Point pmin(0.0, 0.0, 0.0);
@@ -190,7 +193,7 @@ void test_staleness_and_interpolation() {
 int main() {
     std::cout << "=== Running BSpline Interpolate Tests ===" << std::endl;
 
-    test_matrix_4d_bspline();
+//    test_matrix_4d_bspline();
     test_bspline_construction_and_validation();
     test_set_bspline_order();
     test_staleness_and_interpolation();

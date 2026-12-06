@@ -152,6 +152,21 @@ private:
 	bool bsp_valid;          // true only between a kernels_bspline() call and the
 	                         // next kernels()/set_bspline_order() call that invalidates it
 
+	// Dedicated, contiguous B-spline coefficient storage -- one double per
+	// voxel over est_box, kept entirely separate from kern_4d/Matrix_4d.
+	// Lekien's array-of-structs layout exists to serve its own multi-field
+	// corner access pattern; B-spline only ever needs this one field, so a
+	// flat array avoids the large, cache-unfriendly stride that existed when
+	// it was interleaved inside Matrix_4d's per-voxel block. Allocated in
+	// init(), only when bspline support is requested (bspline_order != 0);
+	// same dimensions as est_box, fixed for the object's lifetime.
+	std::vector<double> bsp_coeffs;
+	int bsp_nx, bsp_ny, bsp_nz;
+
+	inline int bsp_index(int x, int y, int z) const { return (x * bsp_ny + y) * bsp_nz + z; }
+	inline double get_bsp(int x, int y, int z) const { return bsp_coeffs[bsp_index(x, y, z)]; }
+	inline void set_bsp(int x, int y, int z, double val) { bsp_coeffs[bsp_index(x, y, z)] = val; }
+
 	void set_bspline_poles(int order); // fills bsp_poles/bsp_gain for order (3/5/7)
 
 	// General uniform centered B-spline basis function of the given degree,
