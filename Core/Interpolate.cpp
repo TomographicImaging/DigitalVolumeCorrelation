@@ -83,21 +83,29 @@ void Interpolate::init(const BoundBox *region, double frame, int bspline_order)
 	*/
 	//
 
-	// single block allocated for the kernels
-	kern_4d = new Matrix_4d(est_box->iwide(), est_box->ihigh(), est_box->itall());
-
 	bsp_nx = est_box->iwide();
 	bsp_ny = est_box->ihigh();
 	bsp_nz = est_box->itall();
-	if (bspline_order != 0)
-		bsp_coeffs.assign((size_t)bsp_nx * bsp_ny * bsp_nz, 0.0);
 
 	bsp_order = 0;
 	bsp_halo_reserved = (bspline_order == 0) ? 0 : (bspline_order + 1) / 2;
 	bsp_gain = 1.0;
 	bsp_valid = false;
+	bsp_raw_loaded = false;
+
 	if (bspline_order != 0)
+	{
+		// B-spline object: one double per voxel, nothing else
+		kern_4d = nullptr;
+		bsp_coeffs.assign((size_t)bsp_nx * bsp_ny * bsp_nz, 0.0);
 		set_bspline_poles(bspline_order);	// also sets bsp_order
+		return;
+	}
+
+	// --- legacy (trilinear/tricubic) object from here on ---
+
+	// single block allocated for the kernels
+	kern_4d = new Matrix_4d(est_box->iwide(), est_box->ihigh(), est_box->itall());
 
 	// the Lekein inverse matrix
 	BI = Eigen::MatrixXd(64, 64);
@@ -253,6 +261,8 @@ void Interpolate::set_bspline_order(int order)
 
 	set_bspline_poles(order);
 	bsp_valid = false;	// coefficients (if any) were computed for the old order
+	// note: if kernels_bspline() already ran, bsp_coeffs holds filtered values,
+	// not raw voxels -- kernels() must reload before kernels_bspline() is rerun
 }
 /******************************************************************************/
 double Interpolate::bspline_basis(int degree, double x)
@@ -374,11 +384,11 @@ void Interpolate::bspline_filter_1d(std::vector<double> &c) const
 /******************************************************************************/
 void Interpolate::kernels_bspline()
 // Computes B-spline interpolation coefficients for the whole est_box from
-// the raw voxel values already loaded by kernels(). Must be re-run whenever
-// kernels() reloads data, or after set_bspline_order() changes the active
-// order. Not lazy/per-cell like the Lekien coefficients -- the recursive
-// filter needs a full line of samples along each axis, so every voxel in
-// est_box is touched.
+// the raw voxel values already loaded into bsp_coeffs by kernels(),
+// filtering them in place. Must be re-run whenever kernels() reloads data.
+// Not lazy/per-cell like the Lekien coefficients -- the recursive filter
+// needs a full line of samples along each axis, so every voxel in est_box
+// is touched.
 //
 // Note on accuracy near the est_box border: the mirror-whole-sample boundary
 // condition is applied at the edges of *this loaded window*, not at the
@@ -395,17 +405,14 @@ void Interpolate::kernels_bspline()
 	if (bsp_order == 0)
 		throw Intrp_Fail();	// this object wasn't constructed with B-spline support
 
+	if (!bsp_raw_loaded)
+		throw Intrp_Fail();	// no fresh kernels() load to filter (already filtered, or never loaded)
+
 	int nx = est_box->iwide();
 	int ny = est_box->ihigh();
 	int nz = est_box->itall();
 
-	// seed the coefficient slot from the raw voxel values; slot 0 is left
-	// untouched so nearest/tri_lin/tri_cub_Lek keep working unmodified
-#pragma omp parallel for
-	for (int ic = 0; ic < nx; ic++)
-		for (int ir = 0; ir < ny; ir++)
-			for (int is = 0; is < nz; is++)
-				set_bsp(ic, ir, is, kern_4d->get(ic, ir, is, 0));
+	// bsp_coeffs already holds the raw voxel values, loaded directly by kernels()
 
 #pragma omp parallel
 	{
@@ -445,6 +452,7 @@ void Interpolate::kernels_bspline()
 			}
 	}
 
+	bsp_raw_loaded = false;	// bsp_coeffs now holds coefficients, not voxels
 	bsp_valid = true;
 }
 /******************************************************************************/
@@ -490,31 +498,32 @@ void Interpolate::tri_bspline(const std::vector<Point> &pts, const BoundBox *bbo
 			}
 			else
 			{
-				for (int t = 0; t < ntap; t++)
-				{
-					int o = t - half_lo;
-					wx[t] = bspline_basis(bsp_order, rx - o);
-					wy[t] = bspline_basis(bsp_order, ry - o);
-					wz[t] = bspline_basis(bsp_order, rz - o);
-				}
+				bspline_weights(bsp_order, rx, wx.data(), nullptr);
+				bspline_weights(bsp_order, ry, wy.data(), nullptr);
+				bspline_weights(bsp_order, rz, wz.data(), nullptr);
 			}
 
+			// separable contraction: sum along x first (contiguous in memory),
+			// then fold into y and z with the y/z weights
 			double val = 0.0;
 			for (int tz = 0; tz < ntap; tz++)
 			{
-				int oz = tz - half_lo;
+				const int oz = tz - half_lo;
+				double v_z = 0.0;
 
 				for (int ty = 0; ty < ntap; ty++)
 				{
-					double wyz = wy[ty] * wz[tz];
-					int oy = ty - half_lo;
+					const int oy = ty - half_lo;
+					const double *row = &bsp_coeffs[bsp_index(cx - half_lo, cy + oy, cz + oz)];
 
+					double sx = 0.0;
 					for (int tx = 0; tx < ntap; tx++)
-					{
-						int ox = tx - half_lo;
-						val += wx[tx] * wyz * get_bsp(cx + ox, cy + oy, cz + oz);
-					}
+						sx += wx[tx] * row[tx];
+
+					v_z += wy[ty] * sx;
 				}
+
+				val += wz[tz] * v_z;
 			}
 
 			ivals[n] = val;
@@ -574,42 +583,41 @@ void Interpolate::tri_bspline_grad(const std::vector<Point> &pts, const BoundBox
 			}
 			else
 			{
-				for (int t = 0; t < ntap; t++)
-				{
-					int o = t - half_lo;
-
-					wx[t] = bspline_basis(bsp_order, rx - o);
-					wy[t] = bspline_basis(bsp_order, ry - o);
-					wz[t] = bspline_basis(bsp_order, rz - o);
-
-					dwx[t] = bspline_basis(bsp_order - 1, rx - o + 0.5) - bspline_basis(bsp_order - 1, rx - o - 0.5);
-					dwy[t] = bspline_basis(bsp_order - 1, ry - o + 0.5) - bspline_basis(bsp_order - 1, ry - o - 0.5);
-					dwz[t] = bspline_basis(bsp_order - 1, rz - o + 0.5) - bspline_basis(bsp_order - 1, rz - o - 0.5);
-				}
+				bspline_weights(bsp_order, rx, wx.data(), dwx.data());
+				bspline_weights(bsp_order, ry, wy.data(), dwy.data());
+				bspline_weights(bsp_order, rz, wz.data(), dwz.data());
 			}
 
+			// separable contraction: sum along x first (contiguous in memory),
+			// then fold each x-row result into y and z with the y/z weights
 			double val = 0.0, gx = 0.0, gy = 0.0, gz = 0.0;
 
 			for (int tz = 0; tz < ntap; tz++)
 			{
-				int oz = tz - half_lo;
+				const int oz = tz - half_lo;
+				double v_z = 0.0, gx_z = 0.0, gy_z = 0.0;	// partial sums over x and y for this z
 
 				for (int ty = 0; ty < ntap; ty++)
 				{
-					int oy = ty - half_lo;
+					const int oy = ty - half_lo;
+					const double *row = &bsp_coeffs[bsp_index(cx - half_lo, cy + oy, cz + oz)];
 
+					double sx = 0.0, sdx = 0.0;			// sums over x: weights and x-derivative weights
 					for (int tx = 0; tx < ntap; tx++)
 					{
-						int ox = tx - half_lo;
-
-						double c = get_bsp(cx + ox, cy + oy, cz + oz);
-
-						val += wx[tx] * wy[ty] * wz[tz] * c;
-						gx  += dwx[tx] * wy[ty] * wz[tz] * c;
-						gy  += wx[tx] * dwy[ty] * wz[tz] * c;
-						gz  += wx[tx] * wy[ty] * dwz[tz] * c;
+						sx  += wx[tx]  * row[tx];
+						sdx += dwx[tx] * row[tx];
 					}
+
+					v_z  += wy[ty]  * sx;
+					gx_z += wy[ty]  * sdx;
+					gy_z += dwy[ty] * sx;
 				}
+
+				val += wz[tz]  * v_z;
+				gx  += wz[tz]  * gx_z;
+				gy  += wz[tz]  * gy_z;
+				gz  += dwz[tz] * v_z;
 			}
 
 			ivals[n] = val;
@@ -653,6 +661,7 @@ void Interpolate::kernels(std::string voxfname, BoundBox *vox_box, int bytes_per
 // before tri_bspline/tri_bspline_grad will accept this new data.
 {
 	bsp_valid = false;
+	bsp_raw_loaded = false;
 
 	std::ifstream vfs;
 	vfs.open(voxfname.c_str(), std::ifstream::in | std::ifstream::binary);
@@ -759,6 +768,44 @@ void Interpolate::kernels(std::string voxfname, BoundBox *vox_box, int bytes_per
 	// *** replace end (old)
 
 
+	// --- B-spline object: voxel values go straight into bsp_coeffs ---
+	// block_buffer and bsp_coeffs share the same order (x fastest, then y,
+	// then z), so voxel n of the buffer is element n of bsp_coeffs.
+	// No Matrix_4d, no derivatives.
+	if (bsp_order != 0)
+	{
+		{ ScopedTimer t(g_t_unpack);
+
+		const long long nvox = (long long)bsp_coeffs.size();
+		const unsigned char *ub = reinterpret_cast<const unsigned char *>(block_buffer.data());
+		double *coef = bsp_coeffs.data();
+
+		if (bytes_per == 1)
+		{
+#pragma omp parallel for
+			for (long long n = 0; n < nvox; n++)
+				coef[n] = ub[n];
+		}
+		else	// 16-bit; byte order from the input file's endian setting
+		{
+			const bool big = (endian == "big");
+#pragma omp parallel for
+			for (long long n = 0; n < nvox; n++)
+			{
+				const unsigned char b0 = ub[2*n];
+				const unsigned char b1 = ub[2*n + 1];
+				coef[n] = big ? (unsigned short)((b0 << 8) | b1)
+				              : (unsigned short)((b1 << 8) | b0);
+			}
+		}
+		} // end ScopedTimer t(g_t_unpack);
+
+		bsp_raw_loaded = true;
+		return;		// derivatives are a tricubic-only step
+	}
+
+	// --- legacy (trilinear/tricubic) object: unchanged from here on ---
+
 	{ ScopedTimer t(g_t_unpack);
 #pragma omp parallel
 	{
@@ -833,6 +880,7 @@ void Interpolate::kernels_derivs()
 // order = f, f'(x), f'(y), f'(z), f''(xy), f''(xz), f''(yz), f'''(xyz)
 //	   [0] [1]    [2]    [3]    [4]      [5]      [6]      [7]
 {
+	if (kern_4d == nullptr) throw Intrp_Fail();	// legacy method called on a B-spline object
 	int size_zk = kern_4d->siz_z()*kern_4d->siz_k();
 	int size_yzk = kern_4d->siz_y()*size_zk;
 
@@ -912,6 +960,7 @@ void Interpolate::kernels_Lekien_all()
 // Not routinely done, but a possibility for very tight interp regions and dense
 // floating clouds.
 {
+	if (kern_4d == nullptr) throw Intrp_Fail();	// legacy method called on a B-spline object
 	Eigen::VectorXd va(64);	// the coveted Lekien coefficients!
 	Eigen::VectorXd vb(64);	// interp cube corner values
 
@@ -948,6 +997,7 @@ void Interpolate::kernels_Lekien_all()
 /******************************************************************************/
 void Interpolate::kernels_Lekien_one(int ic, int ir, int is)
 {
+	if (kern_4d == nullptr) throw Intrp_Fail();	// legacy method called on a B-spline object
 	// don't calculate again if same cell is entered, just retrieve
 	kern_4d->set_Lc_avail(ic, ir, is, true);
 
@@ -975,6 +1025,7 @@ void Interpolate::kernels_Lekien_one(int ic, int ir, int is)
 /******************************************************************************/
 void Interpolate::tri_lin(const std::vector<Point> &pts, const BoundBox *bbox, std::vector<double> &ivals)
 {
+	if (kern_4d == nullptr) throw Intrp_Fail();	// legacy method called on a B-spline object
 	try
 	{
 		act_box->contains(bbox);
@@ -1018,6 +1069,7 @@ void Interpolate::tri_lin(const std::vector<Point> &pts, const BoundBox *bbox, s
 /******************************************************************************/
 void Interpolate::tri_cub_Lek(const std::vector<Point> &pts, const BoundBox *bbox, std::vector<double> &ivals)
 {
+	if (kern_4d == nullptr) throw Intrp_Fail();	// legacy method called on a B-spline object
 	try
 	{
 		act_box->contains(bbox);
