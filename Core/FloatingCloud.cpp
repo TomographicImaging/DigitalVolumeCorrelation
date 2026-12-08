@@ -18,6 +18,7 @@ along with this program.  If not, see <https://www.gnu.org/licenses/>.
 Author(s): Brian Bay (OSU)
 */
 #include "FloatingCloud.h"
+#include <algorithm>	// std::min, std::max
 
 /******************************************************************************/
 // constructor for direct input of subvolume sampling points
@@ -213,13 +214,17 @@ void FloatingCloud::rotate_ptvect(std::vector<Point> &ptvect)
 /******************************************************************************/
 void FloatingCloud::resize_bbox(std::vector<Point> &ptvect)
 {
-	double min_x = 9999.9;	// adjust bounding box
-	double min_y = 9999.9;
-	double min_z = 9999.9;
+	// adjust bounding box; true numeric limits rather than +/-9999.9, which
+	// would silently clip the box for volumes larger than ~10000 voxels on a side
+	const double big = std::numeric_limits<double>::max();
 
-	double max_x = -9999.9;
-	double max_y = -9999.9;
-	double max_z = -9999.9;
+	double min_x = big;
+	double min_y = big;
+	double min_z = big;
+
+	double max_x = -big;
+	double max_y = -big;
+	double max_z = -big;
 
 	bool reset = false;
 
@@ -242,9 +247,176 @@ void FloatingCloud::resize_bbox(std::vector<Point> &ptvect)
 /******************************************************************************/
 
 void FloatingCloud::affine_to (const std::vector<double> &t_vect, int ndof)
+// ndof == 12 is the standard setting and gets its own single-pass path;
+// everything else goes through the original chained transform
+{
+	if (ndof == 12)
+		affine_to_12(t_vect);
+	else
+		affine_to_chained(t_vect, ndof);
+}
+/******************************************************************************/
+void FloatingCloud::transform_matrix(const std::vector<double> &t_vect, int ndof, Mat3 &A)
+{
+	params->set_param_vect(t_vect, ndof);
+
+	A = {{ {{1.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}, {{0.0, 0.0, 1.0}} }};
+	if (ndof <= 3) return;
+
+	// rotation: A = R
+	const auto &R = params->matr_rot();
+	for (int i=0; i<3; i++)
+		for (int j=0; j<3; j++)
+			A[i][j] = R[i][j];
+
+	if (ndof <= 6) return;
+
+	// strain applied to the rotated position: A = R + S*R = (I + S) R
+	const auto &S = params->tens_str();
+	Mat3 SR;
+	for (int i=0; i<3; i++)
+		for (int j=0; j<3; j++)
+			SR[i][j] = S[i][0]*A[0][j] + S[i][1]*A[1][j] + S[i][2]*A[2][j];
+
+	for (int i=0; i<3; i++)
+		for (int j=0; j<3; j++)
+			A[i][j] += SR[i][j];
+}
+/******************************************************************************/
+void FloatingCloud::transform_matrix_derivs(const std::vector<double> &a, int ndof,
+	std::vector<Mat3> &dA)
+{
+	const int nrd = (ndof > 3) ? ndof - 3 : 0;	// non-translation dof's
+	dA.resize(nrd);
+	if (nrd == 0) return;
+
+	// set params at 'a', and read back exactly what SearchParams used
+	Mat3 A;
+	transform_matrix(a, ndof, A);
+
+	const std::vector<double> v = params->vect_all();
+	const std::vector< std::vector<double> > R = params->matr_rot();
+
+	const double sP = std::sin(v[3]), cP = std::cos(v[3]);	// phi
+	const double sT = std::sin(v[4]), cT = std::cos(v[4]);	// the
+	const double sS = std::sin(v[5]), cS = std::cos(v[5]);	// psi
+
+	// dR/d(phi), dR/d(the), dR/d(psi): term-by-term derivatives of the matrix
+	// built in SearchParams::set_param_vect()
+	const Mat3 dR[3] = {
+		{{	// d/d(phi)
+			{{ -cT*sP,                  cT*cP,                  0.0 }},
+			{{ -sS*sT*sP - cS*cP,       sS*sT*cP - cS*sP,       0.0 }},
+			{{ -cS*sT*sP + sS*cP,       cS*sT*cP + sS*sP,       0.0 }}
+		}},
+		{{	// d/d(the)
+			{{ -sT*cP,                  -sT*sP,                 -cT    }},
+			{{  sS*cT*cP,                sS*cT*sP,              -sT*sS }},
+			{{  cS*cT*cP,                cS*cT*sP,              -sT*cS }}
+		}},
+		{{	// d/d(psi)
+			{{  0.0,                     0.0,                    0.0   }},
+			{{  cS*sT*cP + sS*sP,        cS*sT*sP - sS*cP,       cT*cS }},
+			{{ -sS*sT*cP + cS*sP,       -sS*sT*sP - cS*cP,      -cT*sS }}
+		}}
+	};
+
+	// (I + S); S stays zero below ndof 7, matching affine_to_chained
+	Mat3 IpS = {{ {{1.0, 0.0, 0.0}}, {{0.0, 1.0, 0.0}}, {{0.0, 0.0, 1.0}} }};
+	if (ndof > 6)
+	{
+		const std::vector< std::vector<double> > S = params->tens_str();
+		for (int i=0; i<3; i++)
+			for (int j=0; j<3; j++)
+				IpS[i][j] += S[i][j];
+	}
+
+	// rotation: dA/d(angle) = (I + S) * dR/d(angle)
+	const int nrot = std::min(nrd, 3);
+	for (int k=0; k<nrot; k++)
+		for (int i=0; i<3; i++)
+			for (int j=0; j<3; j++)
+				dA[k][i][j] = IpS[i][0]*dR[k][0][j] + IpS[i][1]*dR[k][1][j] + IpS[i][2]*dR[k][2][j];
+
+	// strain: dA/d(e) = E * R, E the unit symmetric matrix for that component.
+	// Component order and placement follow set_param_vect():
+	//   6 exx (0,0)  7 eyy (1,1)  8 ezz (2,2)  9 exy (0,1)  10 eyz (1,2)  11 exz (0,2)
+	// E*R puts R's row q into row p (and row p into row q when p != q).
+	static const int ep[6] = {0, 1, 2, 0, 1, 0};
+	static const int eq[6] = {0, 1, 2, 1, 2, 2};
+
+	for (int m=0; m+3<nrd; m++)
+	{
+		Mat3 &D = dA[3+m];
+		D = {{ {{0.0, 0.0, 0.0}}, {{0.0, 0.0, 0.0}}, {{0.0, 0.0, 0.0}} }};
+
+		const int p = ep[m], q = eq[m];
+		for (int j=0; j<3; j++)
+		{
+			D[p][j] = R[q][j];
+			if (p != q) D[q][j] = R[p][j];
+		}
+	}
+}
+/******************************************************************************/
+void FloatingCloud::affine_to_12(const std::vector<double> &t_vect)
+// x' = c + A*(x_s - c_s), with c = c_s + t the moved reference point, done in a
+// single pass that also finds the bounding box. Equivalent to affine_to_chained()
+// at ndof 12, which applies translate, rotate, strain and resize_bbox as four passes.
+{
+	Mat3 A;
+	transform_matrix(t_vect, 12, A);	// also sets params
+
+	const double tx = params->vect_all()[0];
+	const double ty = params->vect_all()[1];
+	const double tz = params->vect_all()[2];
+
+	const double sx = stable_refpt->x();
+	const double sy = stable_refpt->y();
+	const double sz = stable_refpt->z();
+
+	const double cx = sx + tx;
+	const double cy = sy + ty;
+	const double cz = sz + tz;
+	moving_refpt->Point::move_to(cx, cy, cz);
+
+	const double A00 = A[0][0], A01 = A[0][1], A02 = A[0][2];
+	const double A10 = A[1][0], A11 = A[1][1], A12 = A[1][2];
+	const double A20 = A[2][0], A21 = A[2][1], A22 = A[2][2];
+
+	const double big = std::numeric_limits<double>::max();
+	double min_x = big,  min_y = big,  min_z = big;
+	double max_x = -big, max_y = -big, max_z = -big;
+
+	const std::vector<Point> &sp = stable->ptvect;
+	std::vector<Point> &mp = moving->ptvect;
+
+	for (size_t i=0; i<mp.size(); i++)
+	{
+		const double rx = sp[i].x() - sx;
+		const double ry = sp[i].y() - sy;
+		const double rz = sp[i].z() - sz;
+
+		const double nx = cx + A00*rx + A01*ry + A02*rz;
+		const double ny = cy + A10*rx + A11*ry + A12*rz;
+		const double nz = cz + A20*rx + A21*ry + A22*rz;
+
+		mp[i].Point::move_to(nx, ny, nz);
+
+		min_x = std::min(min_x, nx);  max_x = std::max(max_x, nx);
+		min_y = std::min(min_y, ny);  max_y = std::max(max_y, ny);
+		min_z = std::min(min_z, nz);  max_z = std::max(max_z, nz);
+	}
+
+	if (!mp.empty())
+		moving->Cloud::reset_box(Point(min_x, min_y, min_z), Point(max_x, max_y, max_z));
+}
+/******************************************************************************/
+void FloatingCloud::affine_to_chained (const std::vector<double> &t_vect, int ndof)
 /* A key routine, and somewhat complex. The degrees of freedom are grouped as
 	 (translation), (translation, rotation), (translation, rotation, strain).
 	 For any transform, the floating bbox is adjusted to encompas the cloud.
+	 Original implementation, unchanged; see affine_to() for dispatch.
 */
 {
 	// fill the complete param vector, and form required matrices

@@ -256,6 +256,10 @@ int main(int argc, char *argv[])
 	}
 	std::cout << std::endl << std::endl;
 
+	// diagnostic
+	Search::print_search_times();
+	Interpolate::print_kernel_times();
+
 	// ***** all points processed, clean-up *****
 
 	// stop point processing timer

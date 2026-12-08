@@ -20,6 +20,64 @@ Author(s): Brian Bay (OSU)
 */
 #include "Search.h"
 
+// Uncomment (or pass -DVALIDATE_BSPLINE_JACOBIAN) to compare the new B-spline
+// Jacobian against the legacy implementation for the first 50 evaluations.
+// #define VALIDATE_BSPLINE_JACOBIAN
+
+/******************************************************************************/
+// per-point workflow section timers (TimeTotal/ScopedTimer live in Interpolate.h)
+// names kept <= 10 chars to fit TimeTotal::report()'s %-10s
+// placed here rather than in Interpolate so ref and tar instances are timed separately
+// the B-spline-specific timers (coef, intp, grad) only accumulate when rc->bspline is true
+
+static TimeTotal g_s_ref_load("ref_load");   // interp_ref->kernels()  (read+unpack+derivs)
+static TimeTotal g_s_ref_coef("ref_coef");   // interp_ref->kernels_bspline()
+static TimeTotal g_s_ref_intp("ref_intp");   // interp_ref->tri_bspline()
+static TimeTotal g_s_tar_load("tar_load");   // interp_tar->kernels()
+static TimeTotal g_s_tar_coef("tar_coef");   // interp_tar->kernels_bspline()
+static TimeTotal g_s_lm_total("lm_total");   // whole min_Lev_Mar(), one call per point
+static TimeTotal g_s_lm_prep("lm_prep");     // LM_prep_at(), one call per iteration
+static TimeTotal g_s_tar_grad("tar_grad");   // tri_bspline_grad() inside lm_prep
+static TimeTotal g_s_lm_solve("lm_solve");   // JTJ, JTr, QR solve
+
+// finer breakdown of jac_other (B-spline Jacobian path only)
+static TimeTotal g_s_affine("affine");       // affine_to() at 'a', one per evaluation
+static TimeTotal g_s_obj_res("obj_res");     // obj_fcn_res in bspline_jacobian_at
+static TimeTotal g_s_geom("jac_geom");       // dA/da matrices + geometric Jacobian columns
+static TimeTotal g_s_jnorm("jac_norm");      // SSD/ZSSD/NSSD/ZNSSD Jacobian normalization
+
+void Search::print_search_times()
+{
+	g_s_ref_load.report();
+	g_s_ref_coef.report();
+	g_s_ref_intp.report();
+	g_s_tar_load.report();
+	g_s_tar_coef.report();
+	g_s_lm_total.report();
+	g_s_lm_prep.report();
+	g_s_tar_grad.report();
+	g_s_lm_solve.report();
+
+	std::printf("-- jac_other breakdown --\n");
+	g_s_affine.report();
+	g_s_obj_res.report();
+	g_s_geom.report();
+	g_s_jnorm.report();
+	std::printf("-------------------------\n");
+
+	// derived: what's left over once the timed pieces are subtracted
+	double total = g_s_lm_total.ns.load() * 1e-9;
+	double prep  = g_s_lm_prep.ns.load()  * 1e-9;
+	double grad  = g_s_tar_grad.ns.load() * 1e-9;
+	double solve = g_s_lm_solve.ns.load() * 1e-9;
+	std::printf("%-10s %9.3f s  (lm_prep - tar_grad: Jacobian assembly, copies)\n", "jac_other", prep - grad);
+	std::printf("%-10s %9.3f s  (lm_total - lm_prep - lm_solve: convergence checks etc.)\n", "lm_other", total - prep - solve);
+
+	long long npts = g_s_lm_total.calls.load();
+	if (npts > 0)
+		std::printf("LM evaluations per point: %.2f\n", (double)g_s_lm_prep.calls.load() / npts);
+}
+
 /******************************************************************************/
 Search::Search(RunControl *run)
 {
@@ -212,7 +270,10 @@ void Search::process_point(int t, int n, bool map_flag, int map_id, DataCloud *s
 
 	// par_min and obj_min set within min_Lev_Mar, returns a ConvergenceReason that includes Converged and Maxit codes
 
-	ConvergenceReason opt_status = min_Lev_Mar(start, srch_data);
+	ConvergenceReason opt_status;
+	{ ScopedTimer t(g_s_lm_total);
+	opt_status = min_Lev_Mar(start, srch_data);
+	}
 
 	//std::cout << "convg_result = " << CR_str_vec[opt_status] << std::endl;
 
@@ -233,7 +294,9 @@ void Search::search_pt_setup(Point srch_pt, std::vector<ResultRecord> &neigh_res
 	// interpoaltion taps are done here for each search point to fill the ref_subvol vector
 
 	interp_ref->center_on(srch_pt);
+	{ ScopedTimer t(g_s_ref_load);
 	interp_ref->kernels(rc->ref_fname, vox_box, bytes_per, rc->vol_endian, (unsigned int)rc->ref_hdr_lngth);
+	}
 
 	if (rc->int_typ == trilinear) {
 		interp_ref->tri_lin(fcld->stable->ptvect, fcld->stable->bbox(), ref_subvol);
@@ -242,8 +305,8 @@ void Search::search_pt_setup(Point srch_pt, std::vector<ResultRecord> &neigh_res
 		interp_ref->tri_cub_Lek(fcld->stable->ptvect, fcld->stable->bbox(), ref_subvol);
 	}
 	if (rc->bspline == true) {
-		interp_ref->kernels_bspline();
-		interp_ref->tri_bspline(fcld->stable->ptvect, fcld->stable->bbox(), ref_subvol);
+		{ ScopedTimer t(g_s_ref_coef); interp_ref->kernels_bspline(); }
+		{ ScopedTimer t(g_s_ref_intp); interp_ref->tri_bspline(fcld->stable->ptvect, fcld->stable->bbox(), ref_subvol); }
 	}
 
 	// target volume interpolation preparation
@@ -258,10 +321,13 @@ void Search::search_pt_setup(Point srch_pt, std::vector<ResultRecord> &neigh_res
 	interp_tar->center_on(offset_pt);
 
 	// this covers tri_lin/tri_cub_leK and partially grenerates tri_bspline
+	{ ScopedTimer t(g_s_tar_load);
 	interp_tar->kernels(rc->cor_fname, vox_box, bytes_per, rc->vol_endian, (unsigned int)rc->cor_hdr_lngth);
+	}
 
 	// this completes kernel development when tri_bspline options are active
 	if (rc->bspline == true) {
+		ScopedTimer t(g_s_tar_coef);
 		interp_tar->kernels_bspline();
 	}
 }
@@ -375,7 +441,9 @@ ConvergenceReason Search::min_Lev_Mar(const std::vector<double> &start, DataClou
 	// update iteration loop
 	for (int i=0; i<rc->max_iter; i++) {
 
+		{ ScopedTimer t(g_s_lm_prep);
 		F_curr = LM_prep_at(X_curr, r, J);	// X is a constant input, r and J passed as pointers and modified
+		}
 
 		if (i==0) { iter_stats.obj_beg = F_curr; }
 
@@ -410,9 +478,11 @@ ConvergenceReason Search::min_Lev_Mar(const std::vector<double> &start, DataClou
 		}
 
 		// determine and apply a parameter update, move current data back to previous
+		{ ScopedTimer t(g_s_lm_solve);
 		JTJ = J.transpose()*J;
 		JTr = J.transpose()*r;
 		update = JTJ.colPivHouseholderQr().solve(-JTr);
+		}
 		
 		for (int j=0; j<ndof; j++) {
 			X_prev[j] = X_curr[j];
@@ -583,29 +653,69 @@ double Search::LM_prep_at (const std::vector<double> a, VectorXd &e, MatrixXd &J
 	int npts = e.size();
 	int ndof = a.size();
 
-	std::vector<double> base_res(npts, 0.0);
-
 	if (rc->bspline == true)
 	{
-		// same analytic Jacobian as Jacobian_at() -- see bspline_jacobian_at()
-		// for the derivation. This is the path min_Lev_Mar() actually drives,
-		// so this is where the analytic gradient pays off during a real search.
-		std::vector< std::vector<double> > Jm(npts, std::vector<double>(ndof, 0.0));
+		// writes e and J directly -- see bspline_jacobian_at() for the derivation.
+		// This is the path min_Lev_Mar() actually drives.
+		double obj = bspline_jacobian_at(a, ndof, e, J);
 
-		double obj = bspline_jacobian_at(a, ndof, base_res, Jm);
-
-		for (int j=0; j<npts; j++)
+#ifdef VALIDATE_BSPLINE_JACOBIAN
+		// Compare against the legacy implementation (chained affine transform,
+		// whole-cloud finite differences) for the first few evaluations of the run.
+		static int n_checked = 0;
+		if (n_checked < 50)
 		{
-			e(j) = base_res[j];
+			n_checked++;
+
+			// 1. moved point positions: single-pass affine_to_12 vs chained
+			std::vector<Point> pts_new = fcld->moving->ptvect;
+			fcld->affine_to_chained(a, ndof);
+			double max_dp = 0.0;
+			for (int j=0; j<npts; j++)
+			{
+				max_dp = std::max(max_dp, std::fabs(pts_new[j].x() - fcld->moving->ptvect[j].x()));
+				max_dp = std::max(max_dp, std::fabs(pts_new[j].y() - fcld->moving->ptvect[j].y()));
+				max_dp = std::max(max_dp, std::fabs(pts_new[j].z() - fcld->moving->ptvect[j].z()));
+			}
+
+			// 2. residual and Jacobian
+			std::vector<double> res_old(npts, 0.0);
+			std::vector< std::vector<double> > J_old(npts, std::vector<double>(ndof, 0.0));
+			double obj_old = bspline_jacobian_at_legacy(a, ndof, res_old, J_old);
+
+			double max_de = 0.0;
+			for (int j=0; j<npts; j++)
+				max_de = std::max(max_de, std::fabs(e(j) - res_old[j]));
+
+			// per-column relative difference (columns differ widely in scale), worst column reported
+			double worst_rel = 0.0;
+			int worst_col = -1;
 			for (int i=0; i<ndof; i++)
-				J(j,i) = Jm[j][i];
+			{
+				double max_d = 0.0, max_ref = 0.0;
+				for (int j=0; j<npts; j++)
+				{
+					max_d   = std::max(max_d, std::fabs(J(j,i) - J_old[j][i]));
+					max_ref = std::max(max_ref, std::fabs(J_old[j][i]));
+				}
+				double rel = (max_ref > 0.0) ? max_d / max_ref : max_d;
+				if (rel > worst_rel) { worst_rel = rel; worst_col = i; }
+			}
+
+			std::printf("jac check %2d: max|dpt| %.2e  |dobj| %.2e  max|de| %.2e  worst col %2d rel %.2e\n",
+				n_checked, max_dp, std::fabs(obj - obj_old), max_de, worst_col, worst_rel);
+
+			// legacy call left the moving cloud from the chained transform; put back the new path's state
+			fcld->affine_to(a, ndof);
 		}
+#endif
 
 		return obj;
 	}
 
 	// --- legacy finite-difference path (trilinear/Lekien tricubic) ---
 
+	std::vector<double> base_res(npts, 0.0);
 	std::vector<double> step_res(npts, 0.0);
 	std::vector<double> step_x(ndof, 0.0);
 
@@ -638,37 +748,153 @@ double Search::LM_prep_at (const std::vector<double> a, VectorXd &e, MatrixXd &J
 }
 /******************************************************************************/
 double Search::bspline_jacobian_at(const std::vector<double> &a, int ndof,
+	Eigen::VectorXd &e, Eigen::MatrixXd &J)
+// Residual vector e and Jacobian J for the B-spline path, written directly into
+// the Eigen objects min_Lev_Mar() uses.
+//
+// Chain rule, per sampling point j and parameter a_i:
+//     d(residual_j)/d(a_i) = grad f(x'_j) . d(x'_j)/d(a_i)    [then normalized below]
+//
+// 1. grad f -- the image intensity gradient at the moved point -- is analytic,
+//    from tri_bspline_grad (one interpolation call for the whole cloud).
+//
+// 2. d(x'_j)/d(a_i) -- the purely geometric part. The transform is
+//        x' = c_s + t + A(a) * r,     r = x_s - c_s
+//    (see FloatingCloud::transform_matrix), so
+//        translation a_0..a_2:   d(x')/d(a_i) = unit vector (exact)
+//        all others:             d(x')/d(a_i) = (dA/da_i) * r
+//    The 3x3 matrices dA/da_i are built once per evaluation; no points are
+//    moved to get them. (The previous version moved and copied the whole cloud
+//    twice per non-translation dof, 18 times per evaluation at ndof 12.)
+//
+// 3. The geometric*intensity term G is run through the same normalization each
+//    obj_fcn_res variant applies, so J matches the residual formula exactly --
+//    see ObjectiveFunctions.cpp for the residual definitions this mirrors.
+//    Done as Eigen column operations on J (column-major, so each column is
+//    contiguous), in place.
+{
+	const int npts = (int)e.size();
+
+	bsp_res.resize(npts);
+	bsp_dfdx.resize(npts);
+	bsp_dfdy.resize(npts);
+	bsp_dfdz.resize(npts);
+
+	{ ScopedTimer t(g_s_affine);
+	fcld->affine_to(a, ndof);
+	}
+
+	{ ScopedTimer t(g_s_tar_grad);
+	try {interp_tar->tri_bspline_grad(fcld->moving->ptvect, fcld->moving->bbox(), tar_subvol, bsp_dfdx, bsp_dfdy, bsp_dfdz);}
+	catch (Intrp_Fail) {throw Range_Fail();}
+	}
+
+	double obj;
+	{ ScopedTimer t(g_s_obj_res);
+	obj = obj_fcn_res(ref_subvol, tar_subvol, bsp_res);	// fills bsp_res
+	}
+	e = Eigen::Map<const Eigen::VectorXd>(bsp_res.data(), npts);
+
+	// --- geometric * intensity term, G, built directly in J ---
+	{ ScopedTimer t(g_s_geom);
+
+	Eigen::Map<const Eigen::VectorXd> gx(bsp_dfdx.data(), npts);
+	Eigen::Map<const Eigen::VectorXd> gy(bsp_dfdy.data(), npts);
+	Eigen::Map<const Eigen::VectorXd> gz(bsp_dfdz.data(), npts);
+
+	// translation: d(x')/d(t) is the identity, so G is just the intensity gradient
+	J.col(0) = gx;
+	J.col(1) = gy;
+	J.col(2) = gz;
+
+	if (ndof > 3)
+	{
+		fcld->transform_matrix_derivs(a, ndof, bsp_dA);	// leaves params at 'a'
+
+		const int nrd = ndof - 3;
+		const double sx = fcld->stable_refpt->x();
+		const double sy = fcld->stable_refpt->y();
+		const double sz = fcld->stable_refpt->z();
+		const std::vector<Point> &sp = fcld->stable->ptvect;
+
+		for (int j=0; j<npts; j++)
+		{
+			const double rx = sp[j].x() - sx;
+			const double ry = sp[j].y() - sy;
+			const double rz = sp[j].z() - sz;
+
+			const double fx = bsp_dfdx[j];
+			const double fy = bsp_dfdy[j];
+			const double fz = bsp_dfdz[j];
+
+			for (int k=0; k<nrd; k++)
+			{
+				const FloatingCloud::Mat3 &D = bsp_dA[k];
+
+				// d(x')/d(a_{3+k}) = D * r
+				const double vx = D[0][0]*rx + D[0][1]*ry + D[0][2]*rz;
+				const double vy = D[1][0]*rx + D[1][1]*ry + D[1][2]*rz;
+				const double vz = D[2][0]*rx + D[2][1]*ry + D[2][2]*rz;
+
+				J(j, 3+k) = fx*vx + fy*vy + fz*vz;
+			}
+		}
+	}
+	} // end ScopedTimer g_s_geom
+
+	// --- normalization, matching each obj_fcn_res residual definition ---
+	{ ScopedTimer t(g_s_jnorm);
+
+	Eigen::Map<const Eigen::VectorXd> tar(tar_subvol.data(), npts);
+
+	if (rc->obj_fcn == SSD)
+	{
+		// residual_j = tar_j - ref_j  =>  J = G  (nothing to do)
+	}
+	else if (rc->obj_fcn == ZSSD)
+	{
+		// residual_j = (tar_j-avg_tar) - (ref_j-avg_ref)
+		// => J[j][i] = G[j][i] - avg_j(G[.][i])
+		J.rowwise() -= J.colwise().mean();
+	}
+	else if (rc->obj_fcn == NSSD)
+	{
+		// residual_j = tar_j/Ct - ref_j/Cr,  Ct = sqrt(sum_k tar_k^2)
+		// => J[j][i] = G[j][i]/Ct - tar_j*S_i/Ct^3,  S_i = sum_k tar_k*G[k][i]
+		const double Ct = tar.norm();
+		const Eigen::RowVectorXd S = tar.transpose() * J;	// from G, before J is modified
+		J /= Ct;
+		J.noalias() -= (tar / (Ct*Ct*Ct)) * S;
+	}
+	else if (rc->obj_fcn == ZNSSD)
+	{
+		// residual_j = (tar_j-avg_tar)/Ctb - (ref_j-avg_ref)/Crb,  u_j = tar_j-avg_tar,
+		// Ctb = sqrt(sum_k u_k^2)
+		// => J[j][i] = (G[j][i]-avg(G[.][i]))/Ctb - u_j*T_i/Ctb^3,  T_i = sum_k u_k*G[k][i]
+		const Eigen::VectorXd u = tar.array() - tar.mean();
+		const double Ctb = u.norm();
+		const Eigen::RowVectorXd T = u.transpose() * J;		// from G, before J is modified
+		J.rowwise() -= J.colwise().mean();
+		J /= Ctb;
+		J.noalias() -= (u / (Ctb*Ctb*Ctb)) * T;
+	}
+	} // end ScopedTimer g_s_jnorm
+
+	return obj;
+}
+/******************************************************************************/
+double Search::bspline_jacobian_at_legacy(const std::vector<double> &a, int ndof,
 	std::vector<double> &base_res, std::vector< std::vector<double> > &J)
-// Analytic residual Jacobian using tri_bspline_grad -- ONE interpolation call
-// total (vs. ndof+1 full volume interpolations in the legacy finite-difference
-// path used by trilinear/Lekien tricubic). Shared by Jacobian_at() and
-// LM_prep_at() so the two never drift apart.
-//
-// This is the standard DIC/DVC "steepest descent image" construction:
-// chain-rule the analytic intensity gradient (dfdx/dfdy/dfdz, from
-// tri_bspline_grad, evaluated once at the current parameter vector 'a')
-// through the shape-function (affine transform) Jacobian d(point)/d(parameter).
-// The transform's own parameter->matrix mapping (SearchParams::matr_rot/
-// tens_str) is NOT needed explicitly: d(point)/d(parameter) is obtained
-// instead by calling FloatingCloud::affine_to() itself on perturbed parameter
-// vectors and reading back the resulting point positions -- pure
-// vector/matrix arithmetic over the subvolume's points, no volume
-// interpolation, so this is negligible cost regardless of ndof. Translation
-// dof's (indices 0-2) are exact, not finite-differenced: affine_to() moves
-// every point by exactly (del_x,del_y,del_z) independent of any
-// rotation/strain, so d(point)/d(translation) is exactly the identity.
-//
-// The per-point-per-dof geometric*intensity term (G below) is then run
-// through the same normalization each obj_fcn_res variant applies
-// (mean-subtraction for Z*, sum-of-squares scaling for N*), so the result
-// matches obj_fcn_res's residual formula exactly -- see
-// ObjectiveFunctions.cpp for the residual definitions this mirrors.
+// The previous bspline_jacobian_at, unchanged except that it calls
+// FloatingCloud::affine_to_chained() explicitly, so it remains an independent
+// reference for both the new Jacobian and the single-pass affine_to_12().
+// Used only by VALIDATE_BSPLINE_JACOBIAN; remove once the new path is trusted.
 {
 	int npts = (int)base_res.size();
 
 	std::vector<double> dfdx(npts), dfdy(npts), dfdz(npts);
 
-	fcld->affine_to(a, ndof);
+	fcld->affine_to_chained(a, ndof);
 	try {interp_tar->tri_bspline_grad(fcld->moving->ptvect, fcld->moving->bbox(), tar_subvol, dfdx, dfdy, dfdz);}
 	catch (Intrp_Fail) {throw Range_Fail();}
 
@@ -690,11 +916,11 @@ double Search::bspline_jacobian_at(const std::vector<double> &a, int ndof,
 
 		step_x = a;
 		step_x[i] += h;
-		fcld->affine_to(step_x, ndof);
+		fcld->affine_to_chained(step_x, ndof);
 		std::vector<Point> plus_pts = fcld->moving->ptvect;
 
 		step_x[i] -= 2.0*h;
-		fcld->affine_to(step_x, ndof);
+		fcld->affine_to_chained(step_x, ndof);
 		std::vector<Point> minus_pts = fcld->moving->ptvect;
 
 		for (int j=0; j<npts; j++)
@@ -707,19 +933,16 @@ double Search::bspline_jacobian_at(const std::vector<double> &a, int ndof,
 	}
 
 	// restore fcld->moving to reflect 'a' (we perturbed away from it above)
-	fcld->affine_to(a, ndof);
+	fcld->affine_to_chained(a, ndof);
 
 	if (rc->obj_fcn == SSD)
 	{
-		// residual_j = tar_j - ref_j  =>  d(residual_j)/d(a_i) = G[j][i]
 		for (int j=0; j<npts; j++)
 			for (int i=0; i<ndof; i++)
 				J[j][i] = G[j][i];
 	}
 	else if (rc->obj_fcn == ZSSD)
 	{
-		// residual_j = (tar_j-avg_tar) - (ref_j-avg_ref)
-		// => d(residual_j)/d(a_i) = G[j][i] - avg_i(G)
 		for (int i=0; i<ndof; i++)
 		{
 			double avg_g = 0.0;
@@ -732,8 +955,6 @@ double Search::bspline_jacobian_at(const std::vector<double> &a, int ndof,
 	}
 	else if (rc->obj_fcn == NSSD)
 	{
-		// residual_j = tar_j/Ct - ref_j/Cr,  Ct = sqrt(sum_k tar_k^2)
-		// => d(residual_j)/d(a_i) = G[j][i]/Ct - tar_j*S_i/Ct^3,  S_i = sum_k tar_k*G[k][i]
 		double Ct2 = 0.0;
 		for (int j=0; j<npts; j++) Ct2 += tar_subvol[j]*tar_subvol[j];
 		double Ct = sqrt(Ct2);
@@ -749,9 +970,6 @@ double Search::bspline_jacobian_at(const std::vector<double> &a, int ndof,
 	}
 	else if (rc->obj_fcn == ZNSSD)
 	{
-		// residual_j = (tar_j-avg_tar)/Ctb - (ref_j-avg_ref)/Crb,  u_j = tar_j-avg_tar,
-		// Ctb = sqrt(sum_k u_k^2)
-		// => d(residual_j)/d(a_i) = (G[j][i]-avg_i(G))/Ctb - u_j*T_i/Ctb^3,  T_i = sum_k u_k*G[k][i]
 		double avg_tar = 0.0;
 		for (int j=0; j<npts; j++) avg_tar += tar_subvol[j];
 		avg_tar /= npts;
@@ -789,16 +1007,21 @@ void Search::Jacobian_at (const std::vector<double> a, std::vector< std::vector<
 	int npts = J.size();
 	int ndof = J[0].size();
 
-	std::vector<double> base_res(npts, 0.0);
-
 	if (rc->bspline == true)
 	{
-		bspline_jacobian_at(a, ndof, base_res, J);
+		// compute in Eigen form, then copy out to this function's vector-of-vectors interface
+		Eigen::VectorXd e(npts);
+		Eigen::MatrixXd Je(npts, ndof);
+		bspline_jacobian_at(a, ndof, e, Je);
+		for (int j=0; j<npts; j++)
+			for (int i=0; i<ndof; i++)
+				J[j][i] = Je(j,i);
 		return;
 	}
 
 	// --- legacy finite-difference path (trilinear/Lekien tricubic) ---
 
+	std::vector<double> base_res(npts, 0.0);
 	std::vector<double> step_res(npts, 0.0);
 	std::vector<double> step_x(ndof, 0.0);
 

@@ -122,16 +122,28 @@ public:
 	// the primary optimization method
 	ConvergenceReason min_Lev_Mar(const std::vector<double> &start, DataCloud *srch_data);
 
+	// prints accumulated per-point workflow section times (see Search.cpp)
+	static void print_search_times();
+
 private:
-	// Shared analytic residual-Jacobian assembly for tri_bspline, used by both
-	// Jacobian_at() and LM_prep_at() so the two never drift apart. Evaluates
-	// at 'a' (length ndof), fills base_res[npts] (the residual vector, same
-	// convention as obj_fcn_res) and J[npts][ndof], and returns the objective
-	// function value (same convention as obj_val_at). Throws Range_Fail if the
-	// query points fall outside the interpolator's active region. See
-	// Jacobian_at()'s definition in Search.cpp for the full derivation notes.
+	// Residual and Jacobian for the B-spline path, written directly into the
+	// Eigen e (npts) and J (npts x ndof) that min_Lev_Mar uses -- no
+	// intermediate vector-of-vectors and no copy. Evaluates at 'a', returns the
+	// objective function value. Throws Range_Fail if the query points fall
+	// outside the interpolator's active region. Derivation notes in Search.cpp.
 	double bspline_jacobian_at(const std::vector<double> &a, int ndof,
+		Eigen::VectorXd &e, Eigen::MatrixXd &J);
+
+	// The previous implementation (whole-cloud finite differences of point
+	// positions, vector-of-vectors storage), kept only as the reference for
+	// VALIDATE_BSPLINE_JACOBIAN. Remove once the new path is trusted.
+	double bspline_jacobian_at_legacy(const std::vector<double> &a, int ndof,
 		std::vector<double> &base_res, std::vector< std::vector<double> > &J);
+
+	// scratch buffers reused across bspline_jacobian_at calls (resized on use,
+	// so allocation happens once per run rather than once per iteration)
+	std::vector<double> bsp_res, bsp_dfdx, bsp_dfdy, bsp_dfdz;
+	std::vector<FloatingCloud::Mat3> bsp_dA;
 
 };
 
