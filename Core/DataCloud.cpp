@@ -291,6 +291,26 @@ void DataCloud::sort_neighbor_subsets()
 }
 /******************************************************************************/
 
+void DataCloud::build_dependencies(unsigned int N)
+// For each of the first N points in the search order, count the neighbors that
+// come earlier in the order (the ones a serial run would already have results
+// for), and record the reverse links so finishing a point can release the
+// points waiting on it. Requires order, rank and neigh.
+{
+	n_wait.assign(points.size(), 0);
+	dependents.assign(points.size(), std::vector<int>());
+
+	for (unsigned int i=0; i<N; i++) {
+		int n = order[i];
+		for (int nb : neigh[n]) {
+			if (rank[nb] < rank[n]) {
+				n_wait[n] += 1;
+				dependents[nb].push_back(n);
+			}
+		}
+	}
+}
+/******************************************************************************/
 void DataCloud::organize_cloud(RunControl *run)
 {
 	// logic to determine if a starting point is given or I should use the default
@@ -308,6 +328,11 @@ void DataCloud::organize_cloud(RunControl *run)
 	sort_neighbors_kdtree(start_position);
 	// write sort file
 	write_sort_file(run->pts_fname, neigh);
+
+	// position of each point in the search order, used for wavefront dependencies
+	rank.resize(order.size());
+	for (int i=0; i<(int)order.size(); i++)
+		rank[order[i]] = i;
 
 	// this is where the integration with dvc executable occurs through results storage
 	// *** create storage for results of searches and initialize

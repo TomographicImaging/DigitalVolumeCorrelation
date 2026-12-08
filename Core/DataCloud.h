@@ -110,6 +110,20 @@ public:
 	
 	// indices of points in search order, eg start by distance from [npts]
 	std::vector<int> order;
+
+	// position of each point in the search order: rank[order[i]] == i [npts]
+	// set in organize_cloud; a neighbor nb of point n is "earlier" when rank[nb] < rank[n]
+	std::vector<int> rank;
+
+	// --- wavefront dependencies for parallel point processing (build_dependencies) ---
+	// A point may be processed once all of its earlier neighbors (neigh[n] entries
+	// with lower rank) are finished: those are exactly the neighbors whose results
+	// a serial run would have available, so starting estimates are unchanged.
+	std::vector<int> n_wait;					// [npts] number of earlier neighbors point n waits on
+	std::vector< std::vector<int> > dependents;	// [npts] later points that wait on point n
+
+	// fills n_wait and dependents for the first N points of order
+	void build_dependencies(unsigned int N);
 	
 	// indices of neighbors of a search point
 	std::vector< std::vector<int> > neigh;	// [npts][nnbr], includes self

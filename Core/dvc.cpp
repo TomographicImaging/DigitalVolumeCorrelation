@@ -21,6 +21,12 @@ Author(s): Brian Bay (OSU)
 */
 #include "dvc.h"
 
+#include <queue>
+#include <memory>
+#include <thread>
+#include <utility>
+#include <functional>
+
 /******************************************************************************/
 void echo_vect_upto(std::vector<double> vect, unsigned int n)
 {
@@ -42,17 +48,22 @@ int main(int argc, char *argv[])
 		omp_set_num_threads(nProcessors);
 	}
 
-#pragma omp parallel
-	{
-		if (omp_get_thread_num() == 0)
-		{
-			cout << endl << "Running with threads = " << omp_get_num_threads() << endl;
-		}
-	}
-
 //	std::cout << "Running dvc built from bspline_interp_merge_master branch" << std::endl;
 
 	InputRead in;
+
+	// optional "-threads #" on the command line sets the number of points
+	// processed concurrently; -threads 1 reproduces the serial run
+	int threads_flag = 0;
+	if (in.find_flag("-threads", argc, argv, threads_flag) && threads_flag > 0) {
+		omp_set_num_threads(threads_flag);
+	}
+
+	// points are processed in parallel at the top level; parallel regions
+	// inside Interpolate then run single-threaded within each point's thread
+	omp_set_max_active_levels(1);
+
+	cout << endl << "Running with threads = " << omp_get_max_threads() << endl;
 
 	std::string help("help");
 	std::string example("example");
@@ -193,66 +204,135 @@ int main(int argc, char *argv[])
 	}
 
 	// ***** main search loop *****
+	//
+	// Wavefront-parallel processing. A point is ready once every neighbor that
+	// precedes it in data.order is finished -- exactly the neighbors whose
+	// results a serial run would have when it reached that point, and the only
+	// ones Search::process_point now uses for the starting estimate. So each
+	// point gets the same starting estimate, and the same result, as in the
+	// serial run, for any number of threads.
+	//
+	// Each thread owns one Search object (its own interpolators, sampling cloud
+	// and scratch space). Threads repeatedly take the earliest-ranked ready
+	// point, process it, record the result, and release the later points that
+	// were waiting on it. Everything that touches shared state (the ready queue,
+	// wait counters, results, counts, files, terminal) happens inside the
+	// dvc_queue critical section; process_point itself runs outside it.
 
+	data.build_dependencies(N);
+	std::vector<int> n_wait = data.n_wait;	// working copy, counted down as points finish
+
+	// min-heap on rank: the earliest ready point in the search order comes out first
+	typedef std::pair<int,int> RankPoint;	// (rank, point index)
+	std::priority_queue<RankPoint, std::vector<RankPoint>, std::greater<RankPoint> > ready;
 	for (unsigned int i=0; i<N; i++) {
-
-		// this is the index of the point being processed
 		int n = data.order[i];
+		if (n_wait[n] == 0) ready.push(RankPoint(i, n));
+	}
 
-		// initiate terminal progress output as a single over-written line
-		std::cout << "\r" << i+1 << "/" << N << " " << std::setw(7) << data.labels[n] << " " << std::setprecision(2) << std::fixed 
-			<< "x= " << data.points[n].x() << " " << "y= " << data.points[n].y() << " " << "z= " << data.points[n].z() << " " << std::flush;
+	const int nthreads = omp_get_max_threads();
+	std::vector< std::unique_ptr<Search> > searchers;
+	for (int k=0; k<nthreads; k++)
+		searchers.push_back(std::unique_ptr<Search>(new Search(&run)));
 
-		// this does the actual dvc process for the current point in the list
-		try
+	#pragma omp parallel num_threads(nthreads)
+	{
+		Search &opt = *searchers[omp_get_thread_num()];
+
+		while (true)
 		{
-			optimize.process_point(trg, n, map_on, map_label, &data);
-		}
-		catch (Point_Good)
-		{
-			count_good += 1;
+			int n = -1;
+			bool all_done = false;
 
-			// put point results into DataCloud
-			data.results[trg][n].status = point_good;
-			data.results[trg][n].obj_min = optimize.obj_min;
-			for (int j=0; j<run.num_srch_dof; j++) {
-				data.results[trg][n].par_min[j] = optimize.par_min[j];
+			#pragma omp critical(dvc_queue)
+			{
+				if (!ready.empty()) {
+					n = ready.top().second;
+					ready.pop();
+				}
+				else if (count >= (int)N) {
+					all_done = true;
+				}
 			}
-			data.results[trg][n].iter_stats.convg_status = optimize.iter_stats.convg_status;
-			data.results[trg][n].iter_stats.nits = optimize.iter_stats.nits;
 
-			// during-run output file update for successful search
-			in.append_result(run.res_fname, data.labels[n], data.points[n], point_good, optimize.obj_min, optimize.par_min);
+			if (all_done) break;
 
-			// during-run output terminal status update for successful search
-			terminal_status(optimize);
+			if (n < 0) {
+				// nothing ready yet: other threads are still finishing points this
+				// thread's next point depends on (mainly at the very start of a run)
+				std::this_thread::sleep_for(std::chrono::microseconds(100));
+				continue;
+			}
+
+			// this does the actual dvc process for the point, outside the critical section
+			int status = not_search;
+			try
+			{
+				opt.process_point(trg, n, map_on, map_label, &data);
+			}
+			catch (Point_Good) { status = point_good; }
+			catch (Range_Fail) { status = range_fail; }
+			catch (Convg_Fail) { status = convg_fail; }
+
+			#pragma omp critical(dvc_queue)
+			{
+				// terminal progress output as a single over-written line
+				std::cout << "\r" << count+1 << "/" << N << " " << std::setw(7) << data.labels[n] << " " << std::setprecision(2) << std::fixed
+					<< "x= " << data.points[n].x() << " " << "y= " << data.points[n].y() << " " << "z= " << data.points[n].z() << " ";
+
+				if (status == point_good)
+				{
+					count_good += 1;
+
+					// put point results into DataCloud
+					data.results[trg][n].status = point_good;
+					data.results[trg][n].obj_min = opt.obj_min;
+					for (int j=0; j<run.num_srch_dof; j++) {
+						data.results[trg][n].par_min[j] = opt.par_min[j];
+					}
+					data.results[trg][n].iter_stats.convg_status = opt.iter_stats.convg_status;
+					data.results[trg][n].iter_stats.nits = opt.iter_stats.nits;
+
+					// during-run output file update for successful search
+					in.append_result(run.res_fname, data.labels[n], data.points[n], point_good, opt.obj_min, opt.par_min);
+
+					// during-run output terminal status update for successful search
+					terminal_status(opt);
+				}
+				else if (status == range_fail)
+				{
+					count_range += 1;
+					in.append_result(run.res_fname, data.labels[n], data.points[n], range_fail, opt.obj_min, blank_par_min);
+					std::cout << "Range_Fail";	// terminal status update
+					data.results[trg][n].status = range_fail;
+				}
+				else if (status == convg_fail)
+				{
+					count_convg += 1;
+					in.append_result(run.res_fname, data.labels[n], data.points[n], convg_fail, opt.obj_min, blank_par_min);
+					std::cout << "Convg_Fail";	// terminal status update
+					data.results[trg][n].status = convg_fail;
+				}
+				std::cout << std::flush;
+
+				count += 1;
+
+				if (count % 100 == 0)	// update during-run status file
+				{
+					std::ofstream sta_file(run.sta_fname.c_str(), std::ofstream::app);
+					auto point_time_status = std::chrono::steady_clock::now();
+					std::chrono::duration<double, std::milli> status_ms = point_time_status - point_time_start;
+					double status_sec = status_ms.count() / 1000.0;
+					sta_file << count << " points of " << data.points.size() << " at " << count / status_sec << " pt/sec" << std::endl;
+				}
+
+				// release later points that were waiting on this one
+				for (int d : data.dependents[n]) {
+					n_wait[d] -= 1;
+					if (n_wait[d] == 0) ready.push(RankPoint(data.rank[d], d));
+				}
+			}
 		}
-		catch (Range_Fail)
-		{
-			count_range += 1;
-			in.append_result(run.res_fname, data.labels[n], data.points[n], range_fail, optimize.obj_min, blank_par_min);
-			std::cout << "Range_Fail";	// terminal status update
-			data.results[trg][n].status = range_fail;
-		}
-		catch (Convg_Fail)
-		{
-			count_convg += 1;
-			in.append_result(run.res_fname, data.labels[n], data.points[n], convg_fail, optimize.obj_min, blank_par_min);
-			std::cout << "Convg_Fail";	// terminal status update
-			data.results[trg][n].status = convg_fail;
-		}
-
-		count += 1;
-
-		if (count % 100 == 0)	// update during-run status file
-		{
-			std::ofstream sta_file(run.sta_fname.c_str(), std::ofstream::app);
-			auto point_time_status = std::chrono::steady_clock::now();
-			std::chrono::duration<double, std::milli> status = point_time_status - point_time_start;
-			double status_sec = status.count() / 1000.0;
-			sta_file << count << " points of " << data.points.size() << " at " << count / status_sec << " pt/sec" << std::endl;
-		}
-
 	}
 	std::cout << std::endl << std::endl;
 

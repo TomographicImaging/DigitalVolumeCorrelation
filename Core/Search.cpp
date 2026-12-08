@@ -228,9 +228,17 @@ void Search::process_point(int t, int n, bool map_flag, int map_id, DataCloud *s
 	}
 
 	// vector of ResultRecord for the neighborhood of this search point
+	// Only neighbors EARLIER in the search order are used -- exactly the ones a
+	// serial run has results for (later ones are still not_search there, so this
+	// filter changes nothing serially). Under parallel processing it guarantees
+	// the same starting estimate as serial, and it never reads a later
+	// neighbor's result while another thread may be writing it.
 	std::vector<ResultRecord> neigh_res;
+	const int my_rank = srch_data->rank[n];
 	for (int i=0; i<srch_data->neigh[n].size(); i++) {
-		neigh_res.push_back(srch_data->results[t][srch_data->neigh[n][i]]);
+		int nb = srch_data->neigh[n][i];
+		if (srch_data->rank[nb] < my_rank)
+			neigh_res.push_back(srch_data->results[t][nb]);
 	}
 
 	// this sets par_min to the starting point estimate through starting_param call
@@ -662,6 +670,7 @@ double Search::LM_prep_at (const std::vector<double> a, VectorXd &e, MatrixXd &J
 #ifdef VALIDATE_BSPLINE_JACOBIAN
 		// Compare against the legacy implementation (chained affine transform,
 		// whole-cloud finite differences) for the first few evaluations of the run.
+		// note: debug-only; the counter is not thread-safe, run validation with -threads 1
 		static int n_checked = 0;
 		if (n_checked < 50)
 		{
