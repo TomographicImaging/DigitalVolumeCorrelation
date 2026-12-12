@@ -56,9 +56,14 @@ int main(int argc, char *argv[])
 	// processed concurrently; -threads 1 reproduces the serial run
 	int threads_flag = 0;
 	if (in.find_flag("-threads", argc, argv, threads_flag) && threads_flag > 0) {
+		if (threads_flag > nProcessors) {
+			std::cout << "-threads " << threads_flag << " exceeds the " << nProcessors
+			          << " available processors, using " << nProcessors << std::endl;
+			threads_flag = nProcessors;
+		}
 		omp_set_num_threads(threads_flag);
 	}
-
+	
 	// points are processed in parallel at the top level; parallel regions
 	// inside Interpolate then run single-threaded within each point's thread
 	omp_set_max_active_levels(1);
@@ -218,6 +223,14 @@ int main(int argc, char *argv[])
 	// were waiting on it. Everything that touches shared state (the ready queue,
 	// wait counters, results, counts, files, terminal) happens inside the
 	// dvc_queue critical section; process_point itself runs outside it.
+	//
+	// Some additional explanation. An unprocessed point doesn't need every 
+	// prior point in the full point list processed, it just needs every
+	// prior point within it's local neighborhood processed. This allows
+	// points that are physically seperated to run independently. Instead of
+	// just considering "what order does the code run in?" also ask
+	// "what does each individual step actually depend on?" That froms the basis
+	// of paralellization. 
 
 	data.build_dependencies(N);
 	std::vector<int> n_wait = data.n_wait;	// working copy, counted down as points finish
