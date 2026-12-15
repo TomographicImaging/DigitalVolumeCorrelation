@@ -107,10 +107,11 @@ void Interpolate::init(const BoundBox *region, double frame, int bspline_order)
 	// single block allocated for the kernels
 	kern_4d = new Matrix_4d(est_box->iwide(), est_box->ihigh(), est_box->itall());
 
-	// the Lekein inverse matrix
-	BI = Eigen::MatrixXd(64, 64);
-
-	BI <<
+	// the Lekein inverse matrix, row-major, same values as before.
+	// A flat array rather than Eigen's comma initializer (BI << a, b, ...),
+	// which the compiler parses as 4096 nested operator calls and which
+	// triggers clang's -Wstack-exhausted warning.
+	static const double BI_vals[64 * 64] = {
 		1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 		0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 		-3, 3, 0, 0, 0, 0, 0, 0, -2, -1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
@@ -174,7 +175,9 @@ void Interpolate::init(const BoundBox *region, double frame, int bspline_order)
 		4, 0, -4, 0, -4, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, -2, 0, -2, 0, 2, 0, -2, 0, 2, 0, -2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 		0, 0, 0, 0, 0, 0, 0, 0, 4, 0, -4, 0, -4, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, -2, 0, -2, 0, 2, 0, -2, 0, 2, 0, -2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 0, 1, 0,
 		-12, 12, 12, -12, 12, -12, -12, 12, -8, -4, 8, 4, 8, 4, -8, -4, -6, 6, -6, 6, 6, -6, 6, -6, -6, 6, 6, -6, -6, 6, 6, -6, -4, -2, -4, -2, 4, 2, 4, 2, -4, -2, 4, 2, -4, -2, 4, 2, -3, 3, -3, 3, -3, 3, -3, 3, -2, -1, -2, -1, -2, -1, -2, -1,
-		8, -8, -8, 8, -8, 8, 8, -8, 4, 4, -4, -4, -4, -4, 4, 4, 4, -4, 4, -4, -4, 4, -4, 4, 4, -4, -4, 4, 4, -4, -4, 4, 2, 2, 2, 2, -2, -2, -2, -2, 2, 2, -2, -2, 2, 2, -2, -2, 2, -2, 2, -2, 2, -2, 2, -2, 1, 1, 1, 1, 1, 1, 1, 1;
+		8, -8, -8, 8, -8, 8, 8, -8, 4, 4, -4, -4, -4, -4, 4, 4, 4, -4, 4, -4, -4, 4, -4, 4, 4, -4, -4, 4, 4, -4, -4, 4, 2, 2, 2, 2, -2, -2, -2, -2, 2, 2, -2, -2, 2, 2, -2, -2, 2, -2, 2, -2, 2, -2, 2, -2, 1, 1, 1, 1, 1, 1, 1, 1
+	};
+	BI = Eigen::Map<const Eigen::Matrix<double, 64, 64, Eigen::RowMajor> >(BI_vals);
 
 	sBI = Eigen::SparseMatrix<double, Eigen::ColMajor>(64, 64);
 	sBI.reserve(Eigen::VectorXi::Constant(64, 27));
@@ -663,6 +666,21 @@ void Interpolate::kernels(std::string voxfname, BoundBox *vox_box, int bytes_per
 	bsp_valid = false;
 	bsp_raw_loaded = false;
 
+	// The whole est_box must lie inside the image volume. A box overhanging
+	// the low side or the last slice reads past the end of the file; one
+	// overhanging the high x or y side would silently read voxels from the
+	// next row or slice. Either way the data would be wrong, so refuse it.
+	// Checked in int, before the coordinates below are converted to size_t
+	// (where a negative value would become a huge offset). The caller
+	// (Search::search_pt_setup) reports this as Voxel_Fail.
+	if (est_box->min().ix() < 0 || est_box->min().iy() < 0 || est_box->min().iz() < 0 ||
+	    est_box->min().ix() + est_box->iwide() > vox_box->iwide() ||
+	    est_box->min().iy() + est_box->ihigh() > vox_box->ihigh() ||
+	    est_box->min().iz() + est_box->itall() > vox_box->itall())
+	{
+		throw Intrp_Fail();
+	}
+
 	std::ifstream vfs;
 	vfs.open(voxfname.c_str(), std::ifstream::in | std::ifstream::binary);
 	if (!vfs)
@@ -728,7 +746,7 @@ void Interpolate::kernels(std::string voxfname, BoundBox *vox_box, int bytes_per
 		if (!vfs)
 		{
 			std::cout << "\n-> Read failed in " << voxfname << "\n\n";
-			return;   // or throw Intrp_Fail, as the rest of the class does
+			throw Intrp_Fail();	// genuine I/O problem; out-of-volume boxes are caught above
 		}
 	}
 	vfs.close();

@@ -35,10 +35,11 @@ const int keywd_missing = -1;
 const int param_invalid = -2;
 
 // used to communicate search result status, ** ought to be an enum
-const int point_good =  0;
-const int range_fail = -1;
-const int convg_fail = -2;
-const int not_search = -3;
+const int point_good =  0;		// converged within range
+const int range_fail = -1;		// hit range limit during optimization
+const int convg_fail = -2;		// failed to converge within max_iter
+const int voxel_fail = -3;		// subvolume sample points outside of voxel data range
+const int not_search = -4;		// all points initially set to this, indicates when processed or not
 
 // used to define and control input options
 /******************************************************************************/
@@ -70,8 +71,9 @@ enum Interp_Type {
 
 // used in throw-catch during optimization
 class Point_Good {};	// search point located with normal return
-class Range_Fail {};	// optimization displaceced to a boundary
-class Convg_Fail {};	// max it exceeded in an optimization routine
+class Range_Fail {};	// hit range limit during optimization
+class Convg_Fail {};	// failed to converge within max_iter
+class Voxel_Fail {};	// subvolume sample points outside of voxel data range
 
 // used in throw-catch during geometric manipulations
 class Bound_Fail {};	// BoundBox not within another, as expected
@@ -82,11 +84,13 @@ class Input_Fail {};	// Reguired input file missing or unreadable
 
 /******************************************************************************/
 
-const std::vector<std::string> CR_str_vec = {"Converged", "Maxit", "NotConverged", "cost", "step", "GradientNorm"};
+const std::vector<std::string> CR_str_vec = {"Converged", "NotConverged", "vox_limits", "step_limits", "max_iter", "cost", "step", "grad"};
 enum ConvergenceReason {
 	Converged,
-	Maxit,
     NotConverged,
+	VoxLimits,		// Voxel_Fail
+	StepLimits,		// Range_Fail
+	Maxit,			// Convg_Fail
     CostChange,
     ParameterChange,
     GradientNorm

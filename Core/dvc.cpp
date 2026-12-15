@@ -188,6 +188,7 @@ int main(int argc, char *argv[])
 	int count_good = 0;
 	int count_range = 0;
 	int count_convg = 0;
+	int count_voxel = 0;
 
 	int ntrg = 1;			// number of correlation file targets, with auto updating of reference in mind, not implemented yet
 	int trg = ntrg - 1;		// trg is an index and becomes 0 for standard single corelation runs
@@ -286,6 +287,7 @@ int main(int argc, char *argv[])
 			catch (Point_Good) { status = point_good; }
 			catch (Range_Fail) { status = range_fail; }
 			catch (Convg_Fail) { status = convg_fail; }
+			catch (Voxel_Fail) { status = voxel_fail; }
 
 			#pragma omp critical(dvc_queue)
 			{
@@ -315,6 +317,8 @@ int main(int argc, char *argv[])
 				else if (status == range_fail)
 				{
 					count_range += 1;
+					//data.results[trg][n].iter_stats.convg_status = opt.iter_stats.convg_status;
+					data.results[trg][n].iter_stats.convg_status = ConvergenceReason::StepLimits;
 					in.append_result(run.res_fname, data.labels[n], data.points[n], range_fail, opt.obj_min, blank_par_min);
 					std::cout << "Range_Fail";	// terminal status update
 					data.results[trg][n].status = range_fail;
@@ -322,9 +326,20 @@ int main(int argc, char *argv[])
 				else if (status == convg_fail)
 				{
 					count_convg += 1;
+					//data.results[trg][n].iter_stats.convg_status = opt.iter_stats.convg_status;
+					data.results[trg][n].iter_stats.convg_status = ConvergenceReason::Maxit;
 					in.append_result(run.res_fname, data.labels[n], data.points[n], convg_fail, opt.obj_min, blank_par_min);
 					std::cout << "Convg_Fail";	// terminal status update
 					data.results[trg][n].status = convg_fail;
+				}
+				else if (status == voxel_fail)
+				{
+					count_voxel += 1;
+					data.results[trg][n].iter_stats.convg_status = opt.iter_stats.convg_status;
+					data.results[trg][n].iter_stats.convg_status = ConvergenceReason::VoxLimits;
+					in.append_result(run.res_fname, data.labels[n], data.points[n], voxel_fail, opt.obj_min, blank_par_min);
+					std::cout << "Voxel_Fail";	// terminal status update
+					data.results[trg][n].status = voxel_fail;
 				}
 				std::cout << std::flush;
 
@@ -366,7 +381,7 @@ int main(int argc, char *argv[])
 	write_result(run.res_fname, trg, count, data);
 
 	// re-write status file with complete results
-	write_status(run.sta_fname, in, &run, count, count_good, count_range, count_convg, elapsed_seconds, dts, dtf);
+	write_status(run.sta_fname, in, &run, count, count_good, count_range, count_convg, count_voxel, elapsed_seconds, dts, dtf);
 
 	// Interpolate::print_kernel_times();
 	// see Interpolate::kernels for setting up timer functions
@@ -379,7 +394,7 @@ void write_result(std::string fname, int trg, int count, DataCloud &data)
 	std::ofstream res_file(fname.c_str(), std::ios_base::out);
 
 	// write header
-	res_file << "," << "x" << "," << "y" << "," << "z";
+	res_file << "n" << "," << "x" << "," << "y" << "," << "z";
 	res_file << "," << "status";
 	res_file << "," << "convg";
 	res_file << "," << "niter";
@@ -440,8 +455,8 @@ void terminal_status(Search &opt)
 }
 /******************************************************************************/
 void write_status(std::string fname, InputRead &in, RunControl *run, 
-					int count, int count_good, int count_range, int count_convg, double elapsed_seconds,
-						time_t dts, time_t dtf)
+					int count, int count_good, int count_range, int count_convg, int count_voxel, 
+					double elapsed_seconds, time_t dts, time_t dtf)
 {
 	in.echo_input(run);
 
@@ -462,6 +477,7 @@ void write_status(std::string fname, InputRead &in, RunControl *run,
 	sta_file << "number successful = " << count_good << "\t(" << 100*((double)count_good/(double)count) << "%)" << endl;
 	sta_file << "number range fail = " << count_range << "\t(" << 100*((double)count_range/(double)count) << "%)" << endl;
 	sta_file << "number convg fail = " << count_convg << "\t(" << 100*((double)count_convg/(double)count) << "%)" << endl;
+	sta_file << "number voxel fail = " << count_voxel << "\t(" << 100*((double)count_voxel/(double)count) << "%)" << endl;
 	sta_file << std::endl;
 
 	return;

@@ -297,13 +297,22 @@ void Search::process_point(int t, int n, bool map_flag, int map_id, DataCloud *s
 /******************************************************************************/
 void Search::search_pt_setup(Point srch_pt, std::vector<ResultRecord> &neigh_res)
 {
+	// initialize convergence status for the point
+	iter_stats.convg_status = ConvergenceReason::NotConverged;
+
 	// target volume interpolation preparation
 	// reading of image data and kernel calculations for the (subvolume) reference box
 	// interpoaltion taps are done here for each search point to fill the ref_subvol vector
 
 	interp_ref->center_on(srch_pt);
+	// kernels() throws Intrp_Fail when the interpolator box does not lie inside
+	// the image volume (point too close to a volume edge) or the read fails;
+	// reported per point as Voxel_Fail
 	{ ScopedTimer t(g_s_ref_load);
-	interp_ref->kernels(rc->ref_fname, vox_box, bytes_per, rc->vol_endian, (unsigned int)rc->ref_hdr_lngth);
+	try {
+		interp_ref->kernels(rc->ref_fname, vox_box, bytes_per, rc->vol_endian, (unsigned int)rc->ref_hdr_lngth);
+	}
+	catch (Intrp_Fail) { throw Voxel_Fail(); }
 	}
 
 	if (rc->int_typ == trilinear) {
@@ -329,8 +338,12 @@ void Search::search_pt_setup(Point srch_pt, std::vector<ResultRecord> &neigh_res
 	interp_tar->center_on(offset_pt);
 
 	// this covers tri_lin/tri_cub_leK and partially grenerates tri_bspline
+	// as for interp_ref above: box outside the image volume, or read failure
 	{ ScopedTimer t(g_s_tar_load);
-	interp_tar->kernels(rc->cor_fname, vox_box, bytes_per, rc->vol_endian, (unsigned int)rc->cor_hdr_lngth);
+	try {
+		interp_tar->kernels(rc->cor_fname, vox_box, bytes_per, rc->vol_endian, (unsigned int)rc->cor_hdr_lngth);
+	}
+	catch (Intrp_Fail) { throw Voxel_Fail(); }
 	}
 
 	// this completes kernel development when tri_bspline options are active
@@ -418,6 +431,8 @@ ConvergenceReason Search::min_Lev_Mar(const std::vector<double> &start, DataClou
 	int ndof = start.size();
 
 	ConvergenceReason convg_status;
+	iter_stats.convg_status = ConvergenceReason::NotConverged; // initialize earlier, to catch voxel_fail?
+
 	Iter_Stats point_stats;
 
 	std::vector<double> X_prev(ndof, 0.0);		// parameter vector of previous  iteration
