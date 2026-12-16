@@ -295,6 +295,10 @@ int main(int argc, char *argv[])
 				std::cout << "\r" << count+1 << "/" << N << " " << std::setw(7) << data.labels[n] << " " << std::setprecision(2) << std::fixed
 					<< "x= " << data.points[n].x() << " " << "y= " << data.points[n].y() << " " << "z= " << data.points[n].z() << " ";
 
+				// data.order contains index values of the point cloud in order of distance from the start_point
+				// results storage fills the data.results vector non-sequentially, adding each index position as it appears
+				// that makes data.results point cloud order by default
+
 				if (status == point_good)
 				{
 					count_good += 1;
@@ -402,29 +406,30 @@ void write_result(std::string fname, int trg, int count, DataCloud &data)
 	res_file << "," << "u" << "," << "v" << "," << "w";
 	res_file << std::endl;
 
+	// data.results is point cloud order by default
+
 	for (unsigned int i = 0; i<count; i++) {
-		int n = data.order[i];
 
 		res_file << std::fixed << std::setprecision(0);
-		res_file << data.labels[n];
+		res_file << data.labels[i];
 
 		res_file << std::fixed << std::setprecision(3);
-		res_file << "," << data.points[n].x() << "," << data.points[n].y() << "," << data.points[n].z();
+		res_file << "," << data.points[i].x() << "," << data.points[i].y() << "," << data.points[i].z();
 
 		res_file << std::fixed << std::setprecision(0); 
-		res_file << "," << data.results[trg][n].status;
+		res_file << "," << data.results[trg][i].status;
 
-		res_file << "," << CR_str_vec[data.results[trg][n].iter_stats.convg_status];
+		res_file << "," << CR_str_vec[data.results[trg][i].iter_stats.convg_status];
 
 		res_file << std::fixed << std::setprecision(0);
-		res_file << "," << data.results[trg][n].iter_stats.nits;
+		res_file << "," << data.results[trg][i].iter_stats.nits;
 
 		res_file << std::fixed << std::setprecision(6);
-		res_file << "," << data.results[trg][n].obj_min;
+		res_file << "," << data.results[trg][i].obj_min;
 
 		res_file << std::fixed << std::setprecision(6);
 		for (int j=0; j<3; j++) {
-			res_file << "," << data.results[trg][n].par_min[j];
+			res_file << "," << data.results[trg][i].par_min[j];
 		}
 
 		res_file << std::endl;

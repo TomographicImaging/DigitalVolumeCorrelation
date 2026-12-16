@@ -673,10 +673,24 @@ void Interpolate::kernels(std::string voxfname, BoundBox *vox_box, int bytes_per
 	// Checked in int, before the coordinates below are converted to size_t
 	// (where a negative value would become a huge offset). The caller
 	// (Search::search_pt_setup) reports this as Voxel_Fail.
-	if (est_box->min().ix() < 0 || est_box->min().iy() < 0 || est_box->min().iz() < 0 ||
-	    est_box->min().ix() + est_box->iwide() > vox_box->iwide() ||
-	    est_box->min().iy() + est_box->ihigh() > vox_box->ihigh() ||
-	    est_box->min().iz() + est_box->itall() > vox_box->itall())
+
+	// this is the original Voxel_Fail test without a 1 voxel added buffer
+	// showed some very small anomolies at points very near the borders
+//	if (est_box->min().ix() < 0 || est_box->min().iy() < 0 || est_box->min().iz() < 0 ||
+//	    est_box->min().ix() + est_box->iwide() > vox_box->iwide() ||
+//	    est_box->min().iy() + est_box->ihigh() > vox_box->ihigh() ||
+//	    est_box->min().iz() + est_box->itall() > vox_box->itall())
+//	{
+//		throw Intrp_Fail();
+//	}
+
+	// adjust for possibility of subvolume points fractionally outside bounds
+	// add a 1 voxel buffer, checked and working
+	// eliminated variable convergence anomolies at a very small number of near boundary points
+	if (est_box->min().ix() < 1 || est_box->min().iy() < 1 || est_box->min().iz() < 1 ||
+	    est_box->min().ix() + est_box->iwide() > vox_box->iwide() - 1 ||
+	    est_box->min().iy() + est_box->ihigh() > vox_box->ihigh() - 1 ||
+	    est_box->min().iz() + est_box->itall() > vox_box->itall() - 1 )
 	{
 		throw Intrp_Fail();
 	}
