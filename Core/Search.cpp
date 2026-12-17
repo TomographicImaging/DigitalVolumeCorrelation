@@ -152,11 +152,27 @@ Search::Search(RunControl *run)
 	// create a box the size of the active region for interp_ref (just the subvolume size)
 	Point act_box_nom_min = Point(0.0, 0.0, 0.0);
 	Point act_box_nom_max = Point(2*subv_rad*rc->subvol_aspect[0], 2*subv_rad*rc->subvol_aspect[1], 2*subv_rad*rc->subvol_aspect[2]);
+
+	// minimum possible size for the ref box
 	BoundBox act_box_ref_nom = BoundBox(act_box_nom_min, act_box_nom_max);	// box without the additional space for search, no grow_by
+
+	// testing equivalent size for ref and tar, grow ref by rc->step_max
+	// getting residual with ref = tar test related to different size boxes
+	// CONFIRMED - significantly better performance in synth volume tests
+	act_box_ref_nom.grow_by(rc->step_max);
+
+	// *** test extending both boxes to reduce mirror effects
+	// in synth volume tests this had neglibable influence and slowed execution
+	// act_box_ref_nom.grow_by(5);
 
 	// create another box of subvolume size, then enlarge to accomodate the search region
 	BoundBox act_box_tar_nom = BoundBox(act_box_nom_min, act_box_nom_max);
 	act_box_tar_nom.grow_by(rc->step_max);		// this increases act_box by step_max to accomdate subvolume movement during iteration
+
+	// *** test extending both boxes to reduce mirror effects
+	// in synth volume tests this had neglibable influence and slowed execution
+	//act_box_tar_nom.grow_by(5);
+
 
 	if (rc->bspline == true) {
 		const int bspline_order_cfg = rc->bspline_order;

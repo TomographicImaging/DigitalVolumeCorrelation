@@ -382,7 +382,7 @@ int main(int argc, char *argv[])
 	auto dtf = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
 
 	// re-write output file with complete results
-	write_result(run.res_fname, trg, count, data);
+	write_result(run.res_fname, trg, count, run.num_srch_dof, data);
 
 	// re-write status file with complete results
 	write_status(run.sta_fname, in, &run, count, count_good, count_range, count_convg, count_voxel, elapsed_seconds, dts, dtf);
@@ -393,17 +393,20 @@ int main(int argc, char *argv[])
 	return 0;
 }
 /******************************************************************************/
-void write_result(std::string fname, int trg, int count, DataCloud &data)
+void write_result(std::string fname, int trg, int count, int dof, DataCloud &data)
 {
 	std::ofstream res_file(fname.c_str(), std::ios_base::out);
 
 	// write header
+	//(u,v,w,phi,the,psi,exx,eyy,ezz,exy,eyz,exz), angles in rad, nondim strain
 	res_file << "n" << "," << "x" << "," << "y" << "," << "z";
 	res_file << "," << "status";
 	res_file << "," << "convg";
 	res_file << "," << "niter";
 	res_file << "," << "objmin";
 	res_file << "," << "u" << "," << "v" << "," << "w";
+	if (dof == 6 || dof == 12) {res_file << "," << "rx_rad" << "," << "ry_rad" << "," << "rz_rad";}
+	if (dof == 12) {res_file << "," << "exx" << "," << "eyy" << "," << "ezz" << "," << "exy" << "," << "eyz" << "," << "exz";}
 	res_file << std::endl;
 
 	// data.results is point cloud order by default
@@ -427,8 +430,15 @@ void write_result(std::string fname, int trg, int count, DataCloud &data)
 		res_file << std::fixed << std::setprecision(6);
 		res_file << "," << data.results[trg][i].obj_min;
 
-		res_file << std::fixed << std::setprecision(6);
-		for (int j=0; j<3; j++) {
+		// basic output, displacement only at readable precision
+	//	res_file << std::fixed << std::setprecision(6);
+	//	for (int j=0; j<3; j++) {
+	//		res_file << "," << data.results[trg][i].par_min[j];
+	//	}
+
+		// enhanced output, all output at greater precision
+		res_file << std::scientific << std::setprecision(9);
+		for (int j=0; j<dof; j++) {
 			res_file << "," << data.results[trg][i].par_min[j];
 		}
 

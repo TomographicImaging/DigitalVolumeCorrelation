@@ -24,6 +24,11 @@ Author(s): Brian Bay (OSU)
 #include <cmath>
 #include <algorithm>
 
+// *** diganostic 
+//#include <atomic>
+//static std::atomic<long long> g_stencil_out{0};	// queries whose tap stencil leaves the loaded block
+// end *** diagnostic
+
 /*****************************************************************************/
 Interpolate::~Interpolate()
 {
@@ -593,6 +598,27 @@ void Interpolate::tri_bspline_grad(const std::vector<Point> &pts, const BoundBox
 
 			// separable contraction: sum along x first (contiguous in memory),
 			// then fold each x-row result into y and z with the y/z weights
+
+
+			// *** diagnostic: checking proper interpolation box management, may be an overrun
+			/*
+			// taps run from offset -half_lo to +half_lo+1 on each axis
+			if (cx - half_lo < 0 || cx + half_lo + 1 >= bsp_nx ||
+			    cy - half_lo < 0 || cy + half_lo + 1 >= bsp_ny ||
+			    cz - half_lo < 0 || cz + half_lo + 1 >= bsp_nz)
+			{
+				if (g_stencil_out++ == 0)	// print the first one only
+				{
+					#pragma omp critical(stencil_report)
+					std::printf("\nstencil outside block: cx %d cy %d cz %d, block %d x %d x %d, half_lo %d\n",
+						cx, cy, cz, bsp_nx, bsp_ny, bsp_nz, half_lo);
+				}
+			}
+			*/
+			// *** end diagnostic
+
+
+
 			double val = 0.0, gx = 0.0, gy = 0.0, gz = 0.0;
 
 			for (int tz = 0; tz < ntap; tz++)
@@ -647,6 +673,11 @@ void Interpolate::print_kernel_times()
 	g_t_read.report();
 	g_t_unpack.report();
 	g_t_derivs.report();
+
+	// *** diganostic
+	//std::printf("stencil_out %lld queries\n", g_stencil_out.load());
+	// *** end diagnostic
+
 }
 
 /******************************************************************************/
@@ -674,23 +705,16 @@ void Interpolate::kernels(std::string voxfname, BoundBox *vox_box, int bytes_per
 	// (where a negative value would become a huge offset). The caller
 	// (Search::search_pt_setup) reports this as Voxel_Fail.
 
-	// this is the original Voxel_Fail test without a 1 voxel added buffer
-	// showed some very small anomolies at points very near the borders
-//	if (est_box->min().ix() < 0 || est_box->min().iy() < 0 || est_box->min().iz() < 0 ||
-//	    est_box->min().ix() + est_box->iwide() > vox_box->iwide() ||
-//	    est_box->min().iy() + est_box->ihigh() > vox_box->ihigh() ||
-//	    est_box->min().iz() + est_box->itall() > vox_box->itall())
-//	{
-//		throw Intrp_Fail();
-//	}
-
-	// adjust for possibility of subvolume points fractionally outside bounds
-	// add a 1 voxel buffer, checked and working
-	// eliminated variable convergence anomolies at a very small number of near boundary points
-	if (est_box->min().ix() < 1 || est_box->min().iy() < 1 || est_box->min().iz() < 1 ||
-	    est_box->min().ix() + est_box->iwide() > vox_box->iwide() - 1 ||
-	    est_box->min().iy() + est_box->ihigh() > vox_box->ihigh() - 1 ||
-	    est_box->min().iz() + est_box->itall() > vox_box->itall() - 1 )
+	// adjust for problems associated with the bounding faces of the voxel volumes
+	// Keep interpolator boxes off the outermost voxel layer of the volume:
+	// edge slices/rows/columns of CT reconstructions are often artifact-laden
+	// or padded, and boxes touching them produced unstable correlations.
+	
+	const int face_margin = 1;	// voxels
+	if (est_box->min().ix() < face_margin || est_box->min().iy() < face_margin || est_box->min().iz() < face_margin ||
+	    est_box->min().ix() + est_box->iwide() > vox_box->iwide() - face_margin ||
+	    est_box->min().iy() + est_box->ihigh() > vox_box->ihigh() - face_margin ||
+	    est_box->min().iz() + est_box->itall() > vox_box->itall() - face_margin )
 	{
 		throw Intrp_Fail();
 	}
