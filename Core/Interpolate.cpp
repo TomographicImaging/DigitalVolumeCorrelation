@@ -23,6 +23,9 @@ Author(s): Brian Bay (OSU)
 #include <ctime>
 #include <cmath>
 #include <algorithm>
+#include <cstring>
+#include <stdexcept>
+#include "VoxelFile.h"
 
 // *** diganostic 
 //#include <atomic>
@@ -719,13 +722,6 @@ void Interpolate::kernels(std::string voxfname, BoundBox *vox_box, int bytes_per
 		throw Intrp_Fail();
 	}
 
-	std::ifstream vfs;
-	vfs.open(voxfname.c_str(), std::ifstream::in | std::ifstream::binary);
-	if (!vfs)
-	{
-		std::cout << "\n-> Can't open " << voxfname << "\n\n"; return;
-	}
-
 	// size_t used for safe indexing in big files
 	size_t vox_wide = vox_box->iwide();
 	size_t vox_high = vox_box->ihigh();
@@ -746,11 +742,70 @@ void Interpolate::kernels(std::string voxfname, BoundBox *vox_box, int bytes_per
 	const size_t max_merge_gap = 64 * 1024;
 	const bool slab = (file_row_bytes - bytes_in_row) <= max_merge_gap;
 
-	std::vector<char> block_buffer(est_tall * est_high * bytes_in_row);
-	std::vector<char> plane_buf;
-	if (slab) plane_buf.resize((est_high - 1) * file_row_bytes + bytes_in_row);
+	// Per-thread buffers kept between calls; resize() only reallocates when a
+	// buffer has to grow. (plane_buf is only used by the per-point reader.)
+	static thread_local std::vector<char> block_buffer;
+	static thread_local std::vector<char> plane_buf;
+	block_buffer.resize(est_tall * est_high * bytes_in_row);
+	if (slab && VoxelFile::mode() == VoxelFile::PerPoint)
+		plane_buf.resize((est_high - 1) * file_row_bytes + bytes_in_row);
 
 	char *row_seg = block_buffer.data();
+
+
+	if (VoxelFile::mode() != VoxelFile::PerPoint)
+	{
+	// Whole-volume access (memory-mapped or loaded, see VoxelFile.h): the
+	// file's bytes are one shared read-only array, so copying this box is just
+	// a memcpy per row -- no file open, no seek, no read call per point.
+	{ ScopedTimer t(g_t_read);
+
+	const char *vol = nullptr;
+	size_t vol_size = 0;
+	try
+	{
+		const VoxelFile &vf = VoxelFile::get(voxfname);
+		vol = vf.data();
+		vol_size = vf.size();
+	}
+	catch (const std::exception &e)
+	{
+		// normally caught up front in dvc.cpp; this is a safety net
+		std::cout << "\n-> " << e.what() << "\n\n";
+		throw Intrp_Fail();
+	}
+
+	for (size_t is = 0; is < est_tall; is++)
+	{
+		size_t plane_pos = offset
+			+ bytes_per * ((is + est_box_min_z) * vox_wide * vox_high
+				+ est_box_min_y * vox_wide
+				+ est_box_min_x);
+
+		for (size_t ir = 0; ir < est_high; ir++)
+		{
+			size_t pos = plane_pos + ir * file_row_bytes;
+			if (pos + bytes_in_row > vol_size)
+			{
+				std::cout << "\n-> Read past end of " << voxfname << "\n\n";
+				throw Intrp_Fail();
+			}
+			std::memcpy(row_seg, vol + pos, bytes_in_row);
+			row_seg += bytes_in_row;
+		}
+	}
+	} // end ScopedTimer t(g_t_read);
+	}
+	else
+	{
+	// per-point reader (-read file): the original code, unchanged
+	std::ifstream vfs;
+	vfs.open(voxfname.c_str(), std::ifstream::in | std::ifstream::binary);
+	if (!vfs)
+	{
+		std::cout << "\n-> Can't open " << voxfname << "\n\n"; return;
+	}
+
 
 	{ ScopedTimer t(g_t_read);
 
@@ -789,6 +844,7 @@ void Interpolate::kernels(std::string voxfname, BoundBox *vox_box, int bytes_per
 	}
 	vfs.close();
 	} // end ScopedTimer t(g_t_read);
+	} // end per-point reader
 	// *** replace end (new)
 
 

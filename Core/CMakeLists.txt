@@ -55,6 +55,7 @@ SET (DVC_SRCS ${DVC_SRCS}
 	${CMAKE_CURRENT_SOURCE_DIR}/SearchParams.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/tiff_stack_info.cpp
 	${CMAKE_CURRENT_SOURCE_DIR}/npyparse.cpp
+	${CMAKE_CURRENT_SOURCE_DIR}/VoxelFile.cpp
 	)
 
 add_library(cildvc_static "STATIC" ${DVC_SRCS} )

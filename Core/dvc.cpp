@@ -20,6 +20,7 @@ Author(s): Brian Bay (OSU)
            Edoardo Pasca (UKRI-STFC)
 */
 #include "dvc.h"
+#include "VoxelFile.h"
 
 #include <queue>
 #include <memory>
@@ -64,6 +65,21 @@ int main(int argc, char *argv[])
 		omp_set_num_threads(threads_flag);
 	}
 	
+	// optional "-read map|load|file" on the command line selects how voxel
+	// data is accessed (see VoxelFile.h); default is map
+	VoxelFile::set_mode(VoxelFile::Mapped);
+	for (int a = 1; a < argc; a++) {
+		if (std::string(argv[a]) != "-read") continue;
+		std::string v = (a + 1 < argc) ? argv[a + 1] : "";
+		if      (v == "map")  VoxelFile::set_mode(VoxelFile::Mapped);
+		else if (v == "load") VoxelFile::set_mode(VoxelFile::Loaded);
+		else if (v == "file") VoxelFile::set_mode(VoxelFile::PerPoint);
+		else {
+			std::cout << "-read must be followed by map, load or file" << std::endl;
+			return 0;
+		}
+	}
+
 	// points are processed in parallel at the top level; parallel regions
 	// inside Interpolate then run single-threaded within each point's thread
 	omp_set_max_active_levels(1);
@@ -165,6 +181,24 @@ int main(int argc, char *argv[])
 	// parse and check the input file, fill RunControl
 	if(!in.input_file_read(&run)) return 0;
 
+	// open both volumes once, before any points are processed, so a problem is
+	// reported here rather than at every point; with -read load this is also
+	// where the whole files are read in
+	std::cout << std::endl << "Voxel reads: " << VoxelFile::mode_name(VoxelFile::mode()) << std::endl;
+	if (VoxelFile::mode() != VoxelFile::PerPoint) {
+		try {
+			auto t0 = std::chrono::steady_clock::now();
+			VoxelFile::get(run.ref_fname);
+			VoxelFile::get(run.cor_fname);
+			double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+			std::cout << "volumes opened in " << std::setprecision(2) << std::fixed << sec << " s" << std::endl;
+		}
+		catch (const std::exception &e) {
+			std::cout << std::endl << "-> " << e.what() << std::endl << std::endl;
+			return 0;
+		}
+	}
+
 	// instantiate a DataCloud
 	DataCloud data;
 	// read point could file
@@ -245,6 +279,12 @@ int main(int argc, char *argv[])
 	}
 
 	const int nthreads = omp_get_max_threads();
+
+	// *** diagnostic: wall-clock cost of the serialized result-recording
+	// section, and time threads spend idle waiting for a ready point
+	double crit_sec = 0.0;	// only updated inside critical(dvc_queue), so no race
+	long long n_idle = 0;	// number of 100 us sleeps, summed over threads
+	// *** end diagnostic
 	std::vector< std::unique_ptr<Search> > searchers;
 	for (int k=0; k<nthreads; k++)
 		searchers.push_back(std::unique_ptr<Search>(new Search(&run)));
@@ -274,6 +314,8 @@ int main(int argc, char *argv[])
 			if (n < 0) {
 				// nothing ready yet: other threads are still finishing points this
 				// thread's next point depends on (mainly at the very start of a run)
+				#pragma omp atomic
+				n_idle++;	// *** diagnostic
 				std::this_thread::sleep_for(std::chrono::microseconds(100));
 				continue;
 			}
@@ -291,6 +333,8 @@ int main(int argc, char *argv[])
 
 			#pragma omp critical(dvc_queue)
 			{
+				auto crit_t0 = std::chrono::steady_clock::now();	// *** diagnostic
+
 				// terminal progress output as a single over-written line
 				std::cout << "\r" << count+1 << "/" << N << " " << std::setw(7) << data.labels[n] << " " << std::setprecision(2) << std::fixed
 					<< "x= " << data.points[n].x() << " " << "y= " << data.points[n].y() << " " << "z= " << data.points[n].z() << " ";
@@ -363,6 +407,9 @@ int main(int argc, char *argv[])
 					n_wait[d] -= 1;
 					if (n_wait[d] == 0) ready.push(RankPoint(data.rank[d], d));
 				}
+
+				// *** diagnostic
+				crit_sec += std::chrono::duration<double>(std::chrono::steady_clock::now() - crit_t0).count();
 			}
 		}
 	}
@@ -372,12 +419,17 @@ int main(int argc, char *argv[])
 	Search::print_search_times();
 	Interpolate::print_kernel_times();
 
+	// *** diagnostic: compare with the elapsed wall time printed below (count / pt/sec)
+	std::cout << "critical sec   " << std::setprecision(3) << std::fixed << crit_sec << " s  (wall clock, serialized)" << std::endl;
+	std::cout << "idle waits     " << n_idle * 1.0e-4 << " s  (summed over threads, 100 us sleeps)" << std::endl;
+
 	// ***** all points processed, clean-up *****
 
 	// stop point processing timer
 	auto point_time_end = std::chrono::steady_clock::now();
 	std::chrono::duration<double, std::milli> elapsed_milliseconds = point_time_end - point_time_start;
 	double elapsed_seconds = elapsed_milliseconds.count() / 1000.0;
+	std::cout << "elapsed        " << elapsed_seconds << " s" << std::endl;	// *** diagnostic
 	std::cout << count / elapsed_seconds << " pt/sec average" << std::endl << std::endl;
 	auto dtf = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
 
@@ -438,8 +490,22 @@ void write_result(std::string fname, int trg, int count, int dof, DataCloud &dat
 
 		// enhanced output, all output at greater precision
 		res_file << std::scientific << std::setprecision(9);
-		for (int j=0; j<dof; j++) {
+		for (int j=0; j<3; j++) {
 			res_file << "," << data.results[trg][i].par_min[j];
+		}
+
+		// synth tests detected nonstandard rotation parameter description
+		// no effect on optimization but corrected here for output
+		if (dof == 6 || dof == 12) {
+			res_file << "," << -data.results[trg][i].par_min[5];
+			res_file << "," << -data.results[trg][i].par_min[4];
+			res_file << "," << -data.results[trg][i].par_min[3];
+		}
+
+		if (dof == 12) {
+			for (int j=6; j<12; j++) {
+				res_file << "," << data.results[trg][i].par_min[j];
+			}
 		}
 
 		res_file << std::endl;

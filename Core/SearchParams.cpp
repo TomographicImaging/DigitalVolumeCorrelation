@@ -108,6 +108,7 @@ void SearchParams::set_param_vect (const std::vector<double> &t_vect, int ndof)
 /******************************************************************************/
 void SearchParams::echo_all ()
 {
+	/*
 	std::cout << "(u,v,w,phi,the,psi,exx,eyy,ezz,exy,eyz,exz)"<< std::endl;
 
 	for (unsigned int i=0; i<par_vect_all.size(); i++)
@@ -118,6 +119,21 @@ void SearchParams::echo_all ()
 	std::cout << "    [ cphi sphi  0][cthe 0  -sthe][1    0    0 ]" << std::endl;
 	std::cout << "A = [-sphi cphi  0][ 0   1    0  ][0  cpsi spsi]" << std::endl;
 	std::cout << "    [  0    0    1][sthe 0   cthe][0 -spsi cpsi]" << std::endl;
+	*/
+
+	// actual order detected during synth volume tests
+	std::cout << "(u,v,w,phi,the,psi,exx,eyy,ezz,exy,eyz,exz)"<< std::endl;
+
+	for (unsigned int i=0; i<par_vect_all.size(); i++)
+		std::cout << par_vect_all[i] << " ";
+	std::cout << std::endl<< std::endl;
+
+	std::cout << "roll-pitch-yaw" << std::endl;
+	std::cout << "    [1    0    0 ][cthe 0  -sthe][ cphi sphi  0]" << std::endl;
+	std::cout << "A = [0  cpsi spsi][ 0   1    0  ][-sphi cphi  0]" << std::endl;
+	std::cout << "    [0 -spsi cpsi][sthe 0   cthe][  0    0    1]" << std::endl;
+	std::cout << "output: rx = -psi, ry = -the, rz = -phi;  R = Rx(rx) Ry(ry) Rz(rz)" << std::endl;
+	//
 
 	for (unsigned int i=0; i<par_matr_rot.size(); i++) {
 		for (unsigned int j=0; j<par_matr_rot[i].size(); j++){
