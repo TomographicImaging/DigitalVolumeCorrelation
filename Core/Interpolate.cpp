@@ -24,6 +24,7 @@ Author(s): Brian Bay (OSU)
 #include <cmath>
 #include <algorithm>
 #include <cstring>
+#include <cstdio>
 #include <stdexcept>
 #include "VoxelFile.h"
 
@@ -393,6 +394,221 @@ void Interpolate::bspline_filter_1d(std::vector<double> &c) const
 	}
 }
 /******************************************************************************/
+// ---------------------------------------------------------------------------
+// B-spline prefilter, plane-at-a-time version (used by kernels_bspline).
+//
+// Same mathematics, and the same arithmetic per line in the same order, as
+// Interpolate::bspline_filter_1d / bspline_init_causal / bspline_init_anticausal,
+// so the coefficients are bit-identical to the line-by-line version. What
+// changes is the memory access:
+//
+//   - The old y and z passes copied each line out of bsp_coeffs into a vector
+//     (stride nx or nx*ny through memory), filtered it, and copied it back.
+//     Every element touched a different cache line, and the recursion along
+//     one line can't use vector instructions.
+//   - Here the y and z passes filter all nx lines of a plane together. Each
+//     step of the recursion is one loop over x across a contiguous row, so
+//     memory is read in order and the compiler can vectorize the x loop
+//     (each SIMD lane is a different line, doing exactly its own arithmetic).
+//   - The x pass filters each row in place; no copy.
+//   - The causal-initialization weights depend only on the pole and the line
+//     length, so they are computed once per axis (with the identical scalar
+//     recurrence) instead of once per line.
+// ---------------------------------------------------------------------------
+namespace bsp_prefilter {
+
+// Weights for the causal initialization c[0] = sum_i w[i] * c[i], computed
+// with exactly the arithmetic of Interpolate::bspline_init_causal.
+struct CausalInit
+{
+	bool closed = false;	// true: exact mirror-boundary closed form (short lines)
+	int horizon = 0;		// truncated form: terms 0 .. horizon-1
+	std::vector<double> w;	// w[i] multiplies c[i] (i >= 1)
+	double w_last = 0.0;	// closed form: weight on c[n-1] in the first term
+	double denom = 1.0;		// closed form: final divisor
+};
+
+inline CausalInit causal_init(int n, double z, double tolerance)
+{
+	CausalInit ci;
+	int horizon = n;
+
+	if (tolerance > 0.0)
+	{
+		int h = (int)std::ceil(std::log(tolerance) / std::log(std::fabs(z)));
+		horizon = std::min(n, h);
+	}
+
+	ci.w.assign(n > 0 ? n : 1, 0.0);
+
+	if (horizon < n)
+	{
+		ci.closed = false;
+		ci.horizon = horizon;
+		double zn = z;
+		for (int i = 1; i < horizon; i++)
+		{
+			ci.w[i] = zn;
+			zn *= z;
+		}
+	}
+	else
+	{
+		ci.closed = true;
+		double zn = z;
+		double iz = 1.0 / z;
+		double z2n = std::pow(z, n - 1);
+		ci.w_last = z2n;
+		z2n *= z2n * iz;
+		for (int i = 1; i <= n - 2; i++)
+		{
+			ci.w[i] = zn + z2n;
+			zn *= z;
+			z2n *= iz;
+		}
+		ci.denom = 1.0 - std::pow(z, 2 * n - 2);
+	}
+	return ci;
+}
+
+inline std::vector<CausalInit> causal_inits(int n, const std::vector<double> &poles, double tolerance)
+{
+	std::vector<CausalInit> v;
+	for (size_t k = 0; k < poles.size(); k++)
+		v.push_back(causal_init(n, poles[k], tolerance));
+	return v;
+}
+
+// One contiguous line of n samples, filtered in place (the x pass).
+inline void filter_line(double *c, int n, const std::vector<double> &poles,
+	const std::vector<CausalInit> &init, double gain)
+{
+	if (n < 2) return;
+
+	for (int i = 0; i < n; i++)
+		c[i] *= gain;
+
+	for (size_t k = 0; k < poles.size(); k++)
+	{
+		const double z = poles[k];
+		const CausalInit &ci = init[k];
+
+		double sum;
+		if (!ci.closed)
+		{
+			sum = c[0];
+			for (int i = 1; i < ci.horizon; i++)
+				sum += ci.w[i] * c[i];
+		}
+		else
+		{
+			sum = c[0] + ci.w_last * c[n - 1];
+			for (int i = 1; i <= n - 2; i++)
+				sum += ci.w[i] * c[i];
+			sum = sum / ci.denom;
+		}
+		c[0] = sum;
+
+		for (int i = 1; i < n; i++)
+			c[i] += z * c[i - 1];
+
+		c[n - 1] = (z / (z * z - 1.0)) * (z * c[n - 2] + c[n - 1]);
+
+		for (int i = n - 2; i >= 0; i--)
+			c[i] = z * (c[i + 1] - c[i]);
+	}
+}
+
+// m lines filtered together (the y and z passes). Sample i of line j is
+// p[i*stride + j]: row i is m contiguous values, one from each line. Every
+// loop over j does, for each line, exactly what filter_line does for one.
+// s is scratch space of at least m doubles.
+inline void filter_lines(double *p, int m, int n, size_t stride,
+	const std::vector<double> &poles, const std::vector<CausalInit> &init,
+	double gain, double *s)
+{
+	if (n < 2) return;
+
+	for (int i = 0; i < n; i++)
+	{
+		double *r = p + i * stride;
+		for (int j = 0; j < m; j++)
+			r[j] *= gain;
+	}
+
+	for (size_t k = 0; k < poles.size(); k++)
+	{
+		const double z = poles[k];
+		const CausalInit &ci = init[k];
+		double *r0 = p;
+
+		// causal initialization, all lines at once
+		if (!ci.closed)
+		{
+			for (int j = 0; j < m; j++)
+				s[j] = r0[j];
+			for (int i = 1; i < ci.horizon; i++)
+			{
+				const double w = ci.w[i];
+				const double *ri = p + i * stride;
+				for (int j = 0; j < m; j++)
+					s[j] += w * ri[j];
+			}
+		}
+		else
+		{
+			const double *rl = p + (n - 1) * stride;
+			const double wl = ci.w_last;
+			for (int j = 0; j < m; j++)
+				s[j] = r0[j] + wl * rl[j];
+			for (int i = 1; i <= n - 2; i++)
+			{
+				const double w = ci.w[i];
+				const double *ri = p + i * stride;
+				for (int j = 0; j < m; j++)
+					s[j] += w * ri[j];
+			}
+			const double d = ci.denom;
+			for (int j = 0; j < m; j++)
+				s[j] = s[j] / d;
+		}
+		for (int j = 0; j < m; j++)
+			r0[j] = s[j];
+
+		// causal (forward) recursion
+		for (int i = 1; i < n; i++)
+		{
+			double *ri = p + i * stride;
+			const double *rp = ri - stride;
+			for (int j = 0; j < m; j++)
+				ri[j] += z * rp[j];
+		}
+
+		// anticausal initialization
+		{
+			double *rl = p + (n - 1) * stride;
+			const double *rm = rl - stride;
+			for (int j = 0; j < m; j++)
+				rl[j] = (z / (z * z - 1.0)) * (z * rm[j] + rl[j]);
+		}
+
+		// anticausal (backward) recursion
+		for (int i = n - 2; i >= 0; i--)
+		{
+			double *ri = p + i * stride;
+			const double *rn = ri + stride;
+			for (int j = 0; j < m; j++)
+				ri[j] = z * (rn[j] - ri[j]);
+		}
+	}
+}
+
+} // namespace bsp_prefilter
+/******************************************************************************/
+// Define to check the plane-at-a-time prefilter against the original
+// line-by-line version on every box (bit-identical expected). Slow: debug only.
+//#define VALIDATE_BSPLINE_PREFILTER
+
 void Interpolate::kernels_bspline()
 // Computes B-spline interpolation coefficients for the whole est_box from
 // the raw voxel values already loaded into bsp_coeffs by kernels(),
@@ -400,6 +616,10 @@ void Interpolate::kernels_bspline()
 // Not lazy/per-cell like the Lekien coefficients -- the recursive filter
 // needs a full line of samples along each axis, so every voxel in est_box
 // is touched.
+//
+// The filtering itself is done by the bsp_prefilter functions above: same
+// arithmetic per line as bspline_filter_1d, organized so that the y and z
+// passes run along contiguous rows (see the notes there).
 //
 // Note on accuracy near the est_box border: the mirror-whole-sample boundary
 // condition is applied at the edges of *this loaded window*, not at the
@@ -419,49 +639,84 @@ void Interpolate::kernels_bspline()
 	if (!bsp_raw_loaded)
 		throw Intrp_Fail();	// no fresh kernels() load to filter (already filtered, or never loaded)
 
-	int nx = est_box->iwide();
-	int ny = est_box->ihigh();
-	int nz = est_box->itall();
+	const int nx = est_box->iwide();
+	const int ny = est_box->ihigh();
+	const int nz = est_box->itall();
 
 	// bsp_coeffs already holds the raw voxel values, loaded directly by kernels()
 
+#ifdef VALIDATE_BSPLINE_PREFILTER
+	// reference result: the original line-by-line filter on a copy
+	std::vector<double> legacy = bsp_coeffs;
+	{
+		auto at = [&](int x, int y, int z) -> double & { return legacy[((size_t)z * ny + y) * nx + x]; };
+		std::vector<double> line;
+		for (int ir = 0; ir < ny; ir++) for (int is = 0; is < nz; is++) {
+			line.resize(nx);
+			for (int ic = 0; ic < nx; ic++) line[ic] = at(ic, ir, is);
+			bspline_filter_1d(line);
+			for (int ic = 0; ic < nx; ic++) at(ic, ir, is) = line[ic];
+		}
+		for (int ic = 0; ic < nx; ic++) for (int is = 0; is < nz; is++) {
+			line.resize(ny);
+			for (int ir = 0; ir < ny; ir++) line[ir] = at(ic, ir, is);
+			bspline_filter_1d(line);
+			for (int ir = 0; ir < ny; ir++) at(ic, ir, is) = line[ir];
+		}
+		for (int ic = 0; ic < nx; ic++) for (int ir = 0; ir < ny; ir++) {
+			line.resize(nz);
+			for (int is = 0; is < nz; is++) line[is] = at(ic, ir, is);
+			bspline_filter_1d(line);
+			for (int is = 0; is < nz; is++) at(ic, ir, is) = line[is];
+		}
+	}
+#endif
+
+	// same tolerance as bspline_filter_1d
+	const double tolerance = 1e-12;
+	const std::vector<bsp_prefilter::CausalInit> init_x = bsp_prefilter::causal_inits(nx, bsp_poles, tolerance);
+	const std::vector<bsp_prefilter::CausalInit> init_y = bsp_prefilter::causal_inits(ny, bsp_poles, tolerance);
+	const std::vector<bsp_prefilter::CausalInit> init_z = bsp_prefilter::causal_inits(nz, bsp_poles, tolerance);
+
+	double *c = bsp_coeffs.data();	// layout: (z*ny + y)*nx + x, x fastest
+
 #pragma omp parallel
 	{
-		std::vector<double> line;
+		std::vector<double> s(nx);	// scratch for the causal initialization
 
-		// x-axis lines
-#pragma omp for collapse(2)
-		for (int ir = 0; ir < ny; ir++)
-			for (int is = 0; is < nz; is++)
-			{
-				line.resize(nx);
-				for (int ic = 0; ic < nx; ic++) line[ic] = get_bsp(ic, ir, is);
-				bspline_filter_1d(line);
-				for (int ic = 0; ic < nx; ic++) set_bsp(ic, ir, is, line[ic]);
-			}
+		// x pass: each (y,z) row is one contiguous line
+#pragma omp for
+		for (int l = 0; l < ny * nz; l++)
+			bsp_prefilter::filter_line(c + (size_t)l * nx, nx, bsp_poles, init_x, bsp_gain);
 
-		// y-axis lines
-#pragma omp for collapse(2)
-		for (int ic = 0; ic < nx; ic++)
-			for (int is = 0; is < nz; is++)
-			{
-				line.resize(ny);
-				for (int ir = 0; ir < ny; ir++) line[ir] = get_bsp(ic, ir, is);
-				bspline_filter_1d(line);
-				for (int ir = 0; ir < ny; ir++) set_bsp(ic, ir, is, line[ir]);
-			}
+		// y pass: one xy-plane (fixed z) at a time; its nx lines run along y,
+		// consecutive samples nx apart
+#pragma omp for
+		for (int iz = 0; iz < nz; iz++)
+			bsp_prefilter::filter_lines(c + (size_t)iz * nx * ny, nx, ny, (size_t)nx,
+				bsp_poles, init_y, bsp_gain, s.data());
 
-		// z-axis lines
-#pragma omp for collapse(2)
-		for (int ic = 0; ic < nx; ic++)
-			for (int ir = 0; ir < ny; ir++)
-			{
-				line.resize(nz);
-				for (int is = 0; is < nz; is++) line[is] = get_bsp(ic, ir, is);
-				bspline_filter_1d(line);
-				for (int is = 0; is < nz; is++) set_bsp(ic, ir, is, line[is]);
-			}
+		// z pass: one xz-plane (fixed y) at a time; its nx lines run along z,
+		// consecutive samples nx*ny apart
+#pragma omp for
+		for (int iy = 0; iy < ny; iy++)
+			bsp_prefilter::filter_lines(c + (size_t)iy * nx, nx, nz, (size_t)nx * ny,
+				bsp_poles, init_z, bsp_gain, s.data());
 	}
+
+#ifdef VALIDATE_BSPLINE_PREFILTER
+	{
+		size_t nbad = 0;
+		for (size_t i = 0; i < bsp_coeffs.size(); i++)
+			if (std::memcmp(&bsp_coeffs[i], &legacy[i], sizeof(double)) != 0) nbad++;
+		if (nbad > 0)
+		{
+#pragma omp critical(prefilter_report)
+			std::printf("\nprefilter mismatch: %zu of %zu coefficients, box %d x %d x %d\n",
+				nbad, bsp_coeffs.size(), nx, ny, nz);
+		}
+	}
+#endif
 
 	bsp_raw_loaded = false;	// bsp_coeffs now holds coefficients, not voxels
 	bsp_valid = true;

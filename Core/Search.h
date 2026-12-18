@@ -145,6 +145,16 @@ private:
 	std::vector<double> bsp_res, bsp_dfdx, bsp_dfdy, bsp_dfdz;
 	std::vector<FloatingCloud::Mat3> bsp_dA;
 
+	// sampling-point positions relative to the stable reference point,
+	// r = x_s - c_s, as three contiguous arrays. Fixed for a point's whole
+	// search, so filled on the first Jacobian evaluation after process_point()
+	// creates the point's FloatingCloud (bsp_rel_ready is reset there).
+	std::vector<double> bsp_rx, bsp_ry, bsp_rz;
+	bool bsp_rel_ready = false;
+
+	// scratch for the NSSD/ZNSSD Jacobian normalization (npts each)
+	Eigen::VectorXd bsp_u, bsp_v;
+
 };
 
 CCPI_EXPORT std::ostream& operator<<(std::ostream&, const Search &);

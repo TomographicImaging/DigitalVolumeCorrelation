@@ -19,6 +19,7 @@ Author(s): Brian Bay (OSU)
            Edoardo Pasca (UKRI-STFC)   
 */
 #include "Search.h"
+#include <array>
 
 // Uncomment (or pass -DVALIDATE_BSPLINE_JACOBIAN) to compare the new B-spline
 // Jacobian against the legacy implementation for the first 50 evaluations.
@@ -242,6 +243,9 @@ void Search::process_point(int t, int n, bool map_flag, int map_id, DataCloud *s
 		int grid_inc = ceil(pow((double)subv_num,1.0/3.0));
 		fcld = new FloatingCloud(sub_min, sub_max, grid_inc, grid_inc, grid_inc);
 	}
+
+	// new sampling cloud: relative positions for the Jacobian must be refilled
+	bsp_rel_ready = false;
 
 	// vector of ResultRecord for the neighborhood of this search point
 	// Only neighbors EARLIER in the search order are used -- exactly the ones a
@@ -786,6 +790,151 @@ double Search::LM_prep_at (const std::vector<double> a, VectorXd &e, MatrixXd &J
 
 	return obj;
 }
+// ---------------------------------------------------------------------------
+// Jacobian assembly helpers for bspline_jacobian_at (B-spline path).
+//
+// Same arithmetic per element, in the same order, as the previous in-line
+// code, so J is bit-identical; what changes is how the work is organized:
+//
+//   geom_columns: the old loop went point by point and, for each point,
+//     rebuilt all 9 non-translation columns with a full 3x3 multiply each
+//     (D*r, then grad f . (D*r)), writing to 9 columns at once. Now:
+//       - r = x_s - c_s for the sampling points is computed once per point
+//         cloud (it never changes during the search) and kept as three
+//         contiguous arrays, so each column is one simple vectorizable loop;
+//       - rotation columns (dense dA) keep exactly the old expression;
+//       - strain columns use their structure: dA/de = E*R only places rows
+//         of R, so D*r is just w = R*r with zeros elsewhere. w is computed
+//         once per point and shared by all six strain columns. The zero
+//         terms the old code added contribute exactly nothing, and the
+//         expressions below are arranged so that, with or without fused
+//         multiply-add, each result rounds exactly as before.
+//
+//   norm_ns / norm_zn: the NSSD/ZNSSD normalization did three separate
+//     passes over J (subtract column means, divide, subtract outer product)
+//     plus temporary vectors each call. The reductions (means, norms, u^T J)
+//     are still the same Eigen expressions; the three element-wise passes
+//     are now one, with each element rounded at the same steps as before
+//     (separate statements keep the product from being fused into the
+//     subtraction, as it wasn't in Eigen's version).
+// ---------------------------------------------------------------------------
+namespace bsp_jac {
+
+typedef std::array<std::array<double, 3>, 3> Mat3;	// same type as FloatingCloud::Mat3
+
+// Columns 3 .. 3+nrd-1 of G (rotation, then strain), npts rows.
+// dA[k] = dA/d(a[3+k]) from FloatingCloud::transform_matrix_derivs.
+inline void geom_columns(Eigen::MatrixXd &J, int nrd, const std::vector<Mat3> &dA,
+	const double *rx, const double *ry, const double *rz,
+	const double *fx, const double *fy, const double *fz, int npts)
+{
+	// rotation columns: dense dA, same expression as before
+	const int nrot = (nrd < 3) ? nrd : 3;
+	for (int k = 0; k < nrot; k++)
+	{
+		const Mat3 &D = dA[k];
+		const double d00 = D[0][0], d01 = D[0][1], d02 = D[0][2];
+		const double d10 = D[1][0], d11 = D[1][1], d12 = D[1][2];
+		const double d20 = D[2][0], d21 = D[2][1], d22 = D[2][2];
+		double *col = J.col(3 + k).data();
+
+		for (int j = 0; j < npts; j++)
+		{
+			const double vx = d00*rx[j] + d01*ry[j] + d02*rz[j];
+			const double vy = d10*rx[j] + d11*ry[j] + d12*rz[j];
+			const double vz = d20*rx[j] + d21*ry[j] + d22*rz[j];
+			col[j] = fx[j]*vx + fy[j]*vy + fz[j]*vz;
+		}
+	}
+
+	if (nrd <= 3) return;
+
+	// strain columns (nrd == 9): dA/de = E*R, order exx eyy ezz exy eyz exz.
+	// The rows of R are taken from those matrices themselves (exx row 0,
+	// eyy row 1, ezz row 2), so they are exactly the values the old code used.
+	const double R00 = dA[3][0][0], R01 = dA[3][0][1], R02 = dA[3][0][2];
+	const double R10 = dA[4][1][0], R11 = dA[4][1][1], R12 = dA[4][1][2];
+	const double R20 = dA[5][2][0], R21 = dA[5][2][1], R22 = dA[5][2][2];
+
+	double *c_xx = J.col(6).data();
+	double *c_yy = J.col(7).data();
+	double *c_zz = J.col(8).data();
+	double *c_xy = J.col(9).data();
+	double *c_yz = J.col(10).data();
+	double *c_xz = J.col(11).data();
+
+	for (int j = 0; j < npts; j++)
+	{
+		const double w0 = R00*rx[j] + R01*ry[j] + R02*rz[j];	// (R r)_x
+		const double w1 = R10*rx[j] + R11*ry[j] + R12*rz[j];	// (R r)_y
+		const double w2 = R20*rx[j] + R21*ry[j] + R22*rz[j];	// (R r)_z
+
+		const double gx = fx[j], gy = fy[j], gz = fz[j];
+
+		c_xx[j] = gx*w0;			// D*r = (w0, 0, 0)
+		c_yy[j] = gy*w1;			// D*r = (0, w1, 0)
+		c_zz[j] = gz*w2;			// D*r = (0, 0, w2)
+		c_xy[j] = gx*w1 + gy*w0;	// D*r = (w1, w0, 0)
+		{
+			const double t = gy*w2;	// D*r = (0, w2, w1)
+			c_yz[j] = t + gz*w1;
+		}
+		{
+			const double t = gx*w2;	// D*r = (w2, 0, w0)
+			c_xz[j] = t + gz*w0;
+		}
+	}
+}
+
+// NSSD: J = G/Ct - tar * S / Ct^3,  S = tar^T G   (v: scratch, npts)
+inline void norm_ns(Eigen::MatrixXd &J, const Eigen::Map<const Eigen::VectorXd> &tar,
+	Eigen::VectorXd &v)
+{
+	const double Ct = tar.norm();
+	const Eigen::RowVectorXd S = tar.transpose() * J;	// from G, before J is modified
+	v = tar / (Ct*Ct*Ct);
+
+	const int npts = (int)J.rows();
+	for (int i = 0; i < (int)J.cols(); i++)
+	{
+		double *c = J.col(i).data();
+		const double s = S(i);
+		for (int j = 0; j < npts; j++)
+		{
+			const double a = c[j] / Ct;
+			const double p = s * v[j];
+			c[j] = a - p;
+		}
+	}
+}
+
+// ZNSSD: J = (G - mean(G))/Ctb - u * T / Ctb^3,  u = tar - mean(tar),
+// T = u^T G   (u, v: scratch, npts)
+inline void norm_zn(Eigen::MatrixXd &J, const Eigen::Map<const Eigen::VectorXd> &tar,
+	Eigen::VectorXd &u, Eigen::VectorXd &v)
+{
+	u = tar.array() - tar.mean();
+	const double Ctb = u.norm();
+	const Eigen::RowVectorXd T = u.transpose() * J;		// from G, before J is modified
+	const Eigen::RowVectorXd m = J.colwise().mean();	// from G
+	v = u / (Ctb*Ctb*Ctb);
+
+	const int npts = (int)J.rows();
+	for (int i = 0; i < (int)J.cols(); i++)
+	{
+		double *c = J.col(i).data();
+		const double mi = m(i);
+		const double ti = T(i);
+		for (int j = 0; j < npts; j++)
+		{
+			const double a = (c[j] - mi) / Ctb;
+			const double p = ti * v[j];
+			c[j] = a - p;
+		}
+	}
+}
+
+} // namespace bsp_jac
 /******************************************************************************/
 double Search::bspline_jacobian_at(const std::vector<double> &a, int ndof,
 	Eigen::VectorXd &e, Eigen::MatrixXd &J)
@@ -851,34 +1000,31 @@ double Search::bspline_jacobian_at(const std::vector<double> &a, int ndof,
 	{
 		fcld->transform_matrix_derivs(a, ndof, bsp_dA);	// leaves params at 'a'
 
-		const int nrd = ndof - 3;
-		const double sx = fcld->stable_refpt->x();
-		const double sy = fcld->stable_refpt->y();
-		const double sz = fcld->stable_refpt->z();
-		const std::vector<Point> &sp = fcld->stable->ptvect;
-
-		for (int j=0; j<npts; j++)
+		// r = x_s - c_s for every sampling point: fixed for this point's search,
+		// so computed on the first evaluation only (reset in process_point)
+		if (!bsp_rel_ready || (int)bsp_rx.size() != npts)
 		{
-			const double rx = sp[j].x() - sx;
-			const double ry = sp[j].y() - sy;
-			const double rz = sp[j].z() - sz;
+			const double sx = fcld->stable_refpt->x();
+			const double sy = fcld->stable_refpt->y();
+			const double sz = fcld->stable_refpt->z();
+			const std::vector<Point> &sp = fcld->stable->ptvect;
 
-			const double fx = bsp_dfdx[j];
-			const double fy = bsp_dfdy[j];
-			const double fz = bsp_dfdz[j];
-
-			for (int k=0; k<nrd; k++)
+			bsp_rx.resize(npts);
+			bsp_ry.resize(npts);
+			bsp_rz.resize(npts);
+			for (int j=0; j<npts; j++)
 			{
-				const FloatingCloud::Mat3 &D = bsp_dA[k];
-
-				// d(x')/d(a_{3+k}) = D * r
-				const double vx = D[0][0]*rx + D[0][1]*ry + D[0][2]*rz;
-				const double vy = D[1][0]*rx + D[1][1]*ry + D[1][2]*rz;
-				const double vz = D[2][0]*rx + D[2][1]*ry + D[2][2]*rz;
-
-				J(j, 3+k) = fx*vx + fy*vy + fz*vz;
+				bsp_rx[j] = sp[j].x() - sx;
+				bsp_ry[j] = sp[j].y() - sy;
+				bsp_rz[j] = sp[j].z() - sz;
 			}
+			bsp_rel_ready = true;
 		}
+
+		// d(x')/d(a_{3+k}) = dA_k * r, dotted with grad f -- see bsp_jac above
+		bsp_jac::geom_columns(J, ndof - 3, bsp_dA,
+			bsp_rx.data(), bsp_ry.data(), bsp_rz.data(),
+			bsp_dfdx.data(), bsp_dfdy.data(), bsp_dfdz.data(), npts);
 	}
 	} // end ScopedTimer g_s_geom
 
@@ -901,22 +1047,16 @@ double Search::bspline_jacobian_at(const std::vector<double> &a, int ndof,
 	{
 		// residual_j = tar_j/Ct - ref_j/Cr,  Ct = sqrt(sum_k tar_k^2)
 		// => J[j][i] = G[j][i]/Ct - tar_j*S_i/Ct^3,  S_i = sum_k tar_k*G[k][i]
-		const double Ct = tar.norm();
-		const Eigen::RowVectorXd S = tar.transpose() * J;	// from G, before J is modified
-		J /= Ct;
-		J.noalias() -= (tar / (Ct*Ct*Ct)) * S;
+		// (one pass over J, see bsp_jac::norm_ns)
+		bsp_jac::norm_ns(J, tar, bsp_v);
 	}
 	else if (rc->obj_fcn == ZNSSD)
 	{
 		// residual_j = (tar_j-avg_tar)/Ctb - (ref_j-avg_ref)/Crb,  u_j = tar_j-avg_tar,
 		// Ctb = sqrt(sum_k u_k^2)
 		// => J[j][i] = (G[j][i]-avg(G[.][i]))/Ctb - u_j*T_i/Ctb^3,  T_i = sum_k u_k*G[k][i]
-		const Eigen::VectorXd u = tar.array() - tar.mean();
-		const double Ctb = u.norm();
-		const Eigen::RowVectorXd T = u.transpose() * J;		// from G, before J is modified
-		J.rowwise() -= J.colwise().mean();
-		J /= Ctb;
-		J.noalias() -= (u / (Ctb*Ctb*Ctb)) * T;
+		// (one pass over J, see bsp_jac::norm_zn)
+		bsp_jac::norm_zn(J, tar, bsp_u, bsp_v);
 	}
 	} // end ScopedTimer g_s_jnorm
 
