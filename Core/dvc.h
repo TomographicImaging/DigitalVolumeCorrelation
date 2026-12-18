@@ -48,7 +48,7 @@ Author(s): Brian Bay (OSU)
 
 void terminal_status(Search &opt);
 
-void write_result(std::string fname, int trg, int count, int dof, DataCloud &data);
+void write_result(std::string fname, int trg, int count, int n_cloud, unsigned int n_run, int dof, DataCloud &data);
 
 void write_status(std::string fname, InputRead &in, RunControl *run, 
     int count, int count_good, int count_range, int count_convg, int count_voxel, 

@@ -3123,9 +3123,17 @@ int InputRead::result_header(std::string fname, int num_params)
 }
 /******************************************************************************/
 int InputRead::append_result(std::string fname, int n, Point pt, const int status, double obj_min, std::vector<double> result)
+// opens the file, appends one line, closes it: fine for occasional use
 {
 	std::ofstream res_file(fname.c_str(), std::ios_base::out | std::ios_base::app);
 
+	return append_result(res_file, n, pt, status, obj_min, result);
+}
+/******************************************************************************/
+int InputRead::append_result(std::ostream &res_file, int n, Point pt, const int status, double obj_min, const std::vector<double> &result)
+// writes one .disp line to a stream that is already open; used during a run,
+// where the file stays open and the OS batches the writes
+{
 	res_file << std::fixed << std::setprecision(0);
 	res_file << n;
 

@@ -304,6 +304,8 @@ public:
 
 	int result_header(std::string fname, int num_params);
 	int append_result(std::string fname, int n, Point pt, const int status, double obj_min, std::vector<double> result);
+	// same line, written to a stream the caller keeps open for the whole run
+	int append_result(std::ostream &res_file, int n, Point pt, const int status, double obj_min, const std::vector<double> &result);
 
 	// threshold inputs deactivated, option not implemented in code
 	/*

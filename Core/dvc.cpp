@@ -218,6 +218,11 @@ int main(int argc, char *argv[])
 	// establish results file for output while running, in case of interupt
 	in.result_header(run.res_fname, optimize.par_min.size());
 
+	// keep the .disp file open for the whole run: one open instead of one per
+	// point. Lines are buffered and flushed to disk with each progress update
+	// (every progress_sec), so the file stays current if a run is interrupted.
+	std::ofstream disp_file(run.res_fname.c_str(), std::ios_base::out | std::ios_base::app);
+
 	int count = 0;			// required for handling of partial runs, num_points_to_process set
 	int count_good = 0;
 	int count_range = 0;
@@ -239,7 +244,7 @@ int main(int argc, char *argv[])
 	in.append_time_date(run.sta_fname, "Run start: ", dts);
 	
 	unsigned int N = data.points.size();
-	if ((run.num_points_to_process > 1) && (run.num_points_to_process < N)) {
+	if ((run.num_points_to_process > 0) && (run.num_points_to_process < N)) {
 		N = run.num_points_to_process;
 	}
 
@@ -285,6 +290,26 @@ int main(int argc, char *argv[])
 	double crit_sec = 0.0;	// only updated inside critical(dvc_queue), so no race
 	long long n_idle = 0;	// number of 100 us sleeps, summed over threads
 	// *** end diagnostic
+
+	// Progress reporting, done inside the dvc_queue critical section. Point
+	// processing is now fast enough (thousands of points per second) that
+	// per-point terminal output and frequent .stat appends cost real time in
+	// a section only one thread can be in, so both are now time-based:
+	// a single terminal line refreshed every progress_sec, and a .stat line
+	// every status_sec. The final point always updates the terminal line.
+	const auto progress_sec = std::chrono::milliseconds(500);
+	const auto status_sec = std::chrono::seconds(10);
+	auto next_progress = point_time_start;
+	auto next_status = point_time_start + status_sec;
+
+	auto print_progress = [&](std::chrono::steady_clock::time_point now) {
+		double sec = std::chrono::duration<double>(now - point_time_start).count();
+		std::cout << "\r" << count << "/" << N << "  "
+			<< std::setprecision(0) << std::fixed << (sec > 0.0 ? count / sec : 0.0) << " pt/sec"
+			<< "   good " << count_good << "  range " << count_range
+			<< "  convg " << count_convg << "  voxel " << count_voxel << "   " << std::flush;
+	};
+
 	std::vector< std::unique_ptr<Search> > searchers;
 	for (int k=0; k<nthreads; k++)
 		searchers.push_back(std::unique_ptr<Search>(new Search(&run)));
@@ -335,10 +360,6 @@ int main(int argc, char *argv[])
 			{
 				auto crit_t0 = std::chrono::steady_clock::now();	// *** diagnostic
 
-				// terminal progress output as a single over-written line
-				std::cout << "\r" << count+1 << "/" << N << " " << std::setw(7) << data.labels[n] << " " << std::setprecision(2) << std::fixed
-					<< "x= " << data.points[n].x() << " " << "y= " << data.points[n].y() << " " << "z= " << data.points[n].z() << " ";
-
 				// data.order contains index values of the point cloud in order of distance from the start_point
 				// results storage fills the data.results vector non-sequentially, adding each index position as it appears
 				// that makes data.results point cloud order by default
@@ -357,18 +378,14 @@ int main(int argc, char *argv[])
 					data.results[trg][n].iter_stats.nits = opt.iter_stats.nits;
 
 					// during-run output file update for successful search
-					in.append_result(run.res_fname, data.labels[n], data.points[n], point_good, opt.obj_min, opt.par_min);
-
-					// during-run output terminal status update for successful search
-					terminal_status(opt);
+					in.append_result(disp_file, data.labels[n], data.points[n], point_good, opt.obj_min, opt.par_min);
 				}
 				else if (status == range_fail)
 				{
 					count_range += 1;
 					//data.results[trg][n].iter_stats.convg_status = opt.iter_stats.convg_status;
 					data.results[trg][n].iter_stats.convg_status = ConvergenceReason::StepLimits;
-					in.append_result(run.res_fname, data.labels[n], data.points[n], range_fail, opt.obj_min, blank_par_min);
-					std::cout << "Range_Fail";	// terminal status update
+					in.append_result(disp_file, data.labels[n], data.points[n], range_fail, opt.obj_min, blank_par_min);
 					data.results[trg][n].status = range_fail;
 				}
 				else if (status == convg_fail)
@@ -376,8 +393,7 @@ int main(int argc, char *argv[])
 					count_convg += 1;
 					//data.results[trg][n].iter_stats.convg_status = opt.iter_stats.convg_status;
 					data.results[trg][n].iter_stats.convg_status = ConvergenceReason::Maxit;
-					in.append_result(run.res_fname, data.labels[n], data.points[n], convg_fail, opt.obj_min, blank_par_min);
-					std::cout << "Convg_Fail";	// terminal status update
+					in.append_result(disp_file, data.labels[n], data.points[n], convg_fail, opt.obj_min, blank_par_min);
 					data.results[trg][n].status = convg_fail;
 				}
 				else if (status == voxel_fail)
@@ -385,21 +401,25 @@ int main(int argc, char *argv[])
 					count_voxel += 1;
 					data.results[trg][n].iter_stats.convg_status = opt.iter_stats.convg_status;
 					data.results[trg][n].iter_stats.convg_status = ConvergenceReason::VoxLimits;
-					in.append_result(run.res_fname, data.labels[n], data.points[n], voxel_fail, opt.obj_min, blank_par_min);
-					std::cout << "Voxel_Fail";	// terminal status update
+					in.append_result(disp_file, data.labels[n], data.points[n], voxel_fail, opt.obj_min, blank_par_min);
 					data.results[trg][n].status = voxel_fail;
 				}
-				std::cout << std::flush;
-
 				count += 1;
 
-				if (count % 100 == 0)	// update during-run status file
+				// time-based progress: terminal line and during-run status file
+				auto now = std::chrono::steady_clock::now();
+				if (now >= next_progress || count == (int)N)
+				{
+					print_progress(now);
+					disp_file.flush();	// push buffered .disp lines to the file
+					next_progress = now + progress_sec;
+				}
+				if (now >= next_status)
 				{
 					std::ofstream sta_file(run.sta_fname.c_str(), std::ofstream::app);
-					auto point_time_status = std::chrono::steady_clock::now();
-					std::chrono::duration<double, std::milli> status_ms = point_time_status - point_time_start;
-					double status_sec = status_ms.count() / 1000.0;
-					sta_file << count << " points of " << data.points.size() << " at " << count / status_sec << " pt/sec" << std::endl;
+					double status_sec_run = std::chrono::duration<double>(now - point_time_start).count();
+					sta_file << count << " points of " << data.points.size() << " at " << count / status_sec_run << " pt/sec" << std::endl;
+					next_status = now + status_sec;
 				}
 
 				// release later points that were waiting on this one
@@ -433,8 +453,11 @@ int main(int argc, char *argv[])
 	std::cout << count / elapsed_seconds << " pt/sec average" << std::endl << std::endl;
 	auto dtf = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
 
+	// done with the during-run .disp file; close it before it is rewritten
+	disp_file.close();
+
 	// re-write output file with complete results
-	write_result(run.res_fname, trg, count, run.num_srch_dof, data);
+	write_result(run.res_fname, trg, count, data.points.size(), run.num_points_to_process, run.num_srch_dof, data);
 
 	// re-write status file with complete results
 	write_status(run.sta_fname, in, &run, count, count_good, count_range, count_convg, count_voxel, elapsed_seconds, dts, dtf);
@@ -445,7 +468,7 @@ int main(int argc, char *argv[])
 	return 0;
 }
 /******************************************************************************/
-void write_result(std::string fname, int trg, int count, int dof, DataCloud &data)
+void write_result(std::string fname, int trg, int count, int n_cloud, unsigned int n_run, int dof, DataCloud &data)
 {
 	std::ofstream res_file(fname.c_str(), std::ios_base::out);
 
@@ -462,49 +485,61 @@ void write_result(std::string fname, int trg, int count, int dof, DataCloud &dat
 	res_file << std::endl;
 
 	// data.results is point cloud order by default
+	// for search order use int n = data.order[i];
+	// count is number of points actually processed during the run
 
 	for (unsigned int i = 0; i<count; i++) {
 
+		int n;
+		if (count == n_cloud) {			// output in point cloud order
+			n = i;
+		} else {
+			n = data.order[i];			// output in search order
+		}
+
 		res_file << std::fixed << std::setprecision(0);
-		res_file << data.labels[i];
+		res_file << data.labels[n];
 
 		res_file << std::fixed << std::setprecision(3);
-		res_file << "," << data.points[i].x() << "," << data.points[i].y() << "," << data.points[i].z();
+		res_file << "," << data.points[n].x() << "," << data.points[n].y() << "," << data.points[n].z();
 
 		res_file << std::fixed << std::setprecision(0); 
-		res_file << "," << data.results[trg][i].status;
+		res_file << "," << data.results[trg][n].status;
 
-		res_file << "," << CR_str_vec[data.results[trg][i].iter_stats.convg_status];
+		res_file << "," << CR_str_vec[data.results[trg][n].iter_stats.convg_status];
 
 		res_file << std::fixed << std::setprecision(0);
-		res_file << "," << data.results[trg][i].iter_stats.nits;
+		res_file << "," << data.results[trg][n].iter_stats.nits;
 
 		res_file << std::fixed << std::setprecision(6);
-		res_file << "," << data.results[trg][i].obj_min;
+		res_file << "," << data.results[trg][n].obj_min;
 
 		// basic output, displacement only at readable precision
 	//	res_file << std::fixed << std::setprecision(6);
 	//	for (int j=0; j<3; j++) {
-	//		res_file << "," << data.results[trg][i].par_min[j];
+	//		res_file << "," << data.results[trg][n].par_min[j];
 	//	}
 
 		// enhanced output, all output at greater precision
-		res_file << std::scientific << std::setprecision(9);
+		res_file << std::fixed << std::setprecision(6);				// standard runs
+		//res_file << std::scientific << std::setprecision(9);		// synth test runs
 		for (int j=0; j<3; j++) {
-			res_file << "," << data.results[trg][i].par_min[j];
+			res_file << "," << data.results[trg][n].par_min[j];
 		}
 
 		// synth tests detected nonstandard rotation parameter description
 		// no effect on optimization but corrected here for output
+		res_file << std::scientific << std::setprecision(9);
 		if (dof == 6 || dof == 12) {
-			res_file << "," << -data.results[trg][i].par_min[5];
-			res_file << "," << -data.results[trg][i].par_min[4];
-			res_file << "," << -data.results[trg][i].par_min[3];
+			res_file << "," << -data.results[trg][n].par_min[5];
+			res_file << "," << -data.results[trg][n].par_min[4];
+			res_file << "," << -data.results[trg][n].par_min[3];
 		}
 
+		res_file << std::scientific << std::setprecision(9);
 		if (dof == 12) {
 			for (int j=6; j<12; j++) {
-				res_file << "," << data.results[trg][i].par_min[j];
+				res_file << "," << data.results[trg][n].par_min[j];
 			}
 		}
 
