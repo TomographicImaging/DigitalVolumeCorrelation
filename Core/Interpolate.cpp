@@ -410,7 +410,8 @@ void Interpolate::bspline_filter_1d(std::vector<double> &c) const
 //     step of the recursion is one loop over x across a contiguous row, so
 //     memory is read in order and the compiler can vectorize the x loop
 //     (each SIMD lane is a different line, doing exactly its own arithmetic).
-//   - The x pass filters each row in place; no copy.
+//   - The x pass copies blocks of rows side by side into a small buffer and
+//     filters them together the same way (see filter_rows_blocked).
 //   - The causal-initialization weights depend only on the pole and the line
 //     length, so they are computed once per axis (with the identical scalar
 //     recurrence) instead of once per line.
@@ -603,6 +604,42 @@ inline void filter_lines(double *p, int m, int n, size_t stride,
 	}
 }
 
+// The x pass, blocked: lines along x are rows of nx contiguous values. Up to
+// XBLOCK rows at a time are copied side by side into blk (sample i of row j at
+// blk[i*m + j]), filtered together with filter_lines -- the same per-line
+// arithmetic as filter_line, now vectorized across the rows -- and copied
+// back. Filtering one row at a time can't use vector instructions, and each
+// step waits on the one before, which made the x pass 60-70% of the
+// prefilter. blk holds XBLOCK*nx doubles, s XBLOCK.
+const int XBLOCK = 32;
+
+inline void filter_rows_blocked(double *c, int nx, int row_begin, int row_end,
+	const std::vector<double> &poles, const std::vector<CausalInit> &init,
+	double gain, double *blk, double *s)
+{
+	for (int l0 = row_begin; l0 < row_end; l0 += XBLOCK)
+	{
+		const int m = std::min(XBLOCK, row_end - l0);
+		double *r0 = c + (size_t)l0 * nx;
+
+		for (int j = 0; j < m; j++)
+		{
+			const double *r = r0 + (size_t)j * nx;
+			for (int i = 0; i < nx; i++)
+				blk[i * m + j] = r[i];
+		}
+
+		filter_lines(blk, m, nx, (size_t)m, poles, init, gain, s);
+
+		for (int j = 0; j < m; j++)
+		{
+			double *r = r0 + (size_t)j * nx;
+			for (int i = 0; i < nx; i++)
+				r[i] = blk[i * m + j];
+		}
+	}
+}
+
 } // namespace bsp_prefilter
 /******************************************************************************/
 // Define to check the plane-at-a-time prefilter against the original
@@ -682,12 +719,20 @@ void Interpolate::kernels_bspline()
 
 #pragma omp parallel
 	{
-		std::vector<double> s(nx);	// scratch for the causal initialization
+		std::vector<double> s(std::max(nx, bsp_prefilter::XBLOCK));	// scratch for the causal initialization
+		std::vector<double> blk((size_t)bsp_prefilter::XBLOCK * nx);	// x-pass row block
 
-		// x pass: each (y,z) row is one contiguous line
+		// x pass: each (y,z) row is one contiguous line; rows are filtered in
+		// blocks of XBLOCK, side by side (see filter_rows_blocked)
+		const int nrows = ny * nz;
+		const int nblocks = (nrows + bsp_prefilter::XBLOCK - 1) / bsp_prefilter::XBLOCK;
 #pragma omp for
-		for (int l = 0; l < ny * nz; l++)
-			bsp_prefilter::filter_line(c + (size_t)l * nx, nx, bsp_poles, init_x, bsp_gain);
+		for (int b = 0; b < nblocks; b++)
+		{
+			const int r0 = b * bsp_prefilter::XBLOCK;
+			const int r1 = std::min(nrows, r0 + bsp_prefilter::XBLOCK);
+			bsp_prefilter::filter_rows_blocked(c, nx, r0, r1, bsp_poles, init_x, bsp_gain, blk.data(), s.data());
+		}
 
 		// y pass: one xy-plane (fixed z) at a time; its nx lines run along y,
 		// consecutive samples nx apart
@@ -722,7 +767,162 @@ void Interpolate::kernels_bspline()
 	bsp_valid = true;
 }
 /******************************************************************************/
-// this morrors the Lekien interp calls with values only returned
+/******************************************************************************/
+// B-spline tap evaluation, one template instance per order (3, 5, 7).
+//
+// Same arithmetic, in the same order, as the previous run-time-order loops,
+// so values and gradients are bit-identical. With the order known at compile
+// time the compiler fully unrolls the short tap loops (4, 6 or 8 taps), keeps
+// the weights in registers instead of heap vectors, and turns the 1.0/j
+// divisions in the Cox-de Boor weights into constants (a constant division
+// rounds exactly like the run-time one).
+template <int P>
+void Interpolate::tri_bspline_t(const std::vector<Point> &pts, std::vector<double> &ivals) const
+{
+	const int half_lo = (P - 1) / 2;
+	const int ntap = P + 1;
+
+	const int bx = est_box->min().ix();
+	const int by = est_box->min().iy();
+	const int bz = est_box->min().iz();
+	const double *coef = bsp_coeffs.data();
+
+#pragma omp parallel for
+	for (int n = 0; n < (int)pts.size(); n++)
+	{
+		double wx[ntap], wy[ntap], wz[ntap];
+
+		int cx = pts[n].ix() - bx;
+		int cy = pts[n].iy() - by;
+		int cz = pts[n].iz() - bz;
+
+		double rx = pts[n].rx();
+		double ry = pts[n].ry();
+		double rz = pts[n].rz();
+
+		if (P == 3)
+		{
+			cubic_bspline_weights(rx, wx);
+			cubic_bspline_weights(ry, wy);
+			cubic_bspline_weights(rz, wz);
+		}
+		else
+		{
+			bspline_weights_t<P>(rx, wx, nullptr);
+			bspline_weights_t<P>(ry, wy, nullptr);
+			bspline_weights_t<P>(rz, wz, nullptr);
+		}
+
+		// separable contraction: sum along x first (contiguous in memory),
+		// then fold into y and z with the y/z weights
+		double val = 0.0;
+		for (int tz = 0; tz < ntap; tz++)
+		{
+			const int oz = tz - half_lo;
+			double v_z = 0.0;
+
+			for (int ty = 0; ty < ntap; ty++)
+			{
+				const int oy = ty - half_lo;
+				const double *row = &coef[bsp_index(cx - half_lo, cy + oy, cz + oz)];
+
+				double sx = 0.0;
+				for (int tx = 0; tx < ntap; tx++)
+					sx += wx[tx] * row[tx];
+
+				v_z += wy[ty] * sx;
+			}
+
+			val += wz[tz] * v_z;
+		}
+
+		ivals[n] = val;
+	}
+}
+/******************************************************************************/
+template <int P>
+void Interpolate::tri_bspline_grad_t(const std::vector<Point> &pts, std::vector<double> &ivals,
+	std::vector<double> &dfdx, std::vector<double> &dfdy, std::vector<double> &dfdz) const
+{
+	const int half_lo = (P - 1) / 2;
+	const int ntap = P + 1;
+
+	const int bx = est_box->min().ix();
+	const int by = est_box->min().iy();
+	const int bz = est_box->min().iz();
+	const double *coef = bsp_coeffs.data();
+
+#pragma omp parallel for
+	for (int n = 0; n < (int)pts.size(); n++)
+	{
+		double wx[ntap], wy[ntap], wz[ntap];
+		double dwx[ntap], dwy[ntap], dwz[ntap];
+
+		int cx = pts[n].ix() - bx;
+		int cy = pts[n].iy() - by;
+		int cz = pts[n].iz() - bz;
+
+		double rx = pts[n].rx();
+		double ry = pts[n].ry();
+		double rz = pts[n].rz();
+
+		if (P == 3)
+		{
+			cubic_bspline_weights(rx, wx);
+			cubic_bspline_weights(ry, wy);
+			cubic_bspline_weights(rz, wz);
+
+			cubic_bspline_dweights(rx, dwx);
+			cubic_bspline_dweights(ry, dwy);
+			cubic_bspline_dweights(rz, dwz);
+		}
+		else
+		{
+			bspline_weights_t<P>(rx, wx, dwx);
+			bspline_weights_t<P>(ry, wy, dwy);
+			bspline_weights_t<P>(rz, wz, dwz);
+		}
+
+		// separable contraction: sum along x first (contiguous in memory),
+		// then fold each x-row result into y and z with the y/z weights
+		double val = 0.0, gx = 0.0, gy = 0.0, gz = 0.0;
+
+		for (int tz = 0; tz < ntap; tz++)
+		{
+			const int oz = tz - half_lo;
+			double v_z = 0.0, gx_z = 0.0, gy_z = 0.0;	// partial sums over x and y for this z
+
+			for (int ty = 0; ty < ntap; ty++)
+			{
+				const int oy = ty - half_lo;
+				const double *row = &coef[bsp_index(cx - half_lo, cy + oy, cz + oz)];
+
+				double sx = 0.0, sdx = 0.0;			// sums over x: weights and x-derivative weights
+				for (int tx = 0; tx < ntap; tx++)
+				{
+					sx  += wx[tx]  * row[tx];
+					sdx += dwx[tx] * row[tx];
+				}
+
+				v_z  += wy[ty]  * sx;
+				gx_z += wy[ty]  * sdx;
+				gy_z += dwy[ty] * sx;
+			}
+
+			val += wz[tz]  * v_z;
+			gx  += wz[tz]  * gx_z;
+			gy  += wz[tz]  * gy_z;
+			gz  += dwz[tz] * v_z;
+		}
+
+		ivals[n] = val;
+		dfdx[n] = gx;
+		dfdy[n] = gy;
+		dfdz[n] = gz;
+	}
+}
+/******************************************************************************/
+// this mirrors the Lekien interp calls with values only returned
 void Interpolate::tri_bspline(const std::vector<Point> &pts, const BoundBox *bbox, std::vector<double> &ivals)
 {
 	try
@@ -737,63 +937,13 @@ void Interpolate::tri_bspline(const std::vector<Point> &pts, const BoundBox *bbo
 	if (bsp_order == 0 || !bsp_valid)
 		throw Intrp_Fail();	// not configured, or kernels_bspline() hasn't been (re)run since the last kernels()/set_bspline_order()
 
-	const int half_lo = (bsp_order - 1) / 2;
-	const int ntap = bsp_order + 1;
-	const bool fast_cubic = (bsp_order == 3);	// closed-form weights, no bspline_basis() calls
-
-#pragma omp parallel
+	// tap evaluation, one compiled version per order (see tri_bspline_t above)
+	switch (bsp_order)
 	{
-		std::vector<double> wx(ntap), wy(ntap), wz(ntap);
-
-#pragma omp for
-		for (int n = 0; n < (int)pts.size(); n++)
-		{
-			int cx = pts[n].ix() - est_box->min().ix();
-			int cy = pts[n].iy() - est_box->min().iy();
-			int cz = pts[n].iz() - est_box->min().iz();
-
-			double rx = pts[n].rx();
-			double ry = pts[n].ry();
-			double rz = pts[n].rz();
-
-			if (fast_cubic)
-			{
-				cubic_bspline_weights(rx, wx.data());
-				cubic_bspline_weights(ry, wy.data());
-				cubic_bspline_weights(rz, wz.data());
-			}
-			else
-			{
-				bspline_weights(bsp_order, rx, wx.data(), nullptr);
-				bspline_weights(bsp_order, ry, wy.data(), nullptr);
-				bspline_weights(bsp_order, rz, wz.data(), nullptr);
-			}
-
-			// separable contraction: sum along x first (contiguous in memory),
-			// then fold into y and z with the y/z weights
-			double val = 0.0;
-			for (int tz = 0; tz < ntap; tz++)
-			{
-				const int oz = tz - half_lo;
-				double v_z = 0.0;
-
-				for (int ty = 0; ty < ntap; ty++)
-				{
-					const int oy = ty - half_lo;
-					const double *row = &bsp_coeffs[bsp_index(cx - half_lo, cy + oy, cz + oz)];
-
-					double sx = 0.0;
-					for (int tx = 0; tx < ntap; tx++)
-						sx += wx[tx] * row[tx];
-
-					v_z += wy[ty] * sx;
-				}
-
-				val += wz[tz] * v_z;
-			}
-
-			ivals[n] = val;
-		}
+	case 3: tri_bspline_t<3>(pts, ivals); break;
+	case 5: tri_bspline_t<5>(pts, ivals); break;
+	case 7: tri_bspline_t<7>(pts, ivals); break;
+	default: throw Intrp_Fail();
 	}
 }
 /******************************************************************************/
@@ -817,101 +967,13 @@ void Interpolate::tri_bspline_grad(const std::vector<Point> &pts, const BoundBox
 	// as with nearest/tri_lin/tri_cub_Lek/tri_bspline, ivals must already be
 	// sized to pts.size() by the caller; the same applies here to dfdx/dfdy/dfdz
 
-	const int half_lo = (bsp_order - 1) / 2;
-	const int ntap = bsp_order + 1;
-	const bool fast_cubic = (bsp_order == 3);	// closed-form weights, no bspline_basis() calls
-
-#pragma omp parallel
+	// tap evaluation, one compiled version per order (see tri_bspline_grad_t above)
+	switch (bsp_order)
 	{
-		std::vector<double> wx(ntap), wy(ntap), wz(ntap);
-		std::vector<double> dwx(ntap), dwy(ntap), dwz(ntap);
-
-#pragma omp for
-		for (int n = 0; n < (int)pts.size(); n++)
-		{
-			int cx = pts[n].ix() - est_box->min().ix();
-			int cy = pts[n].iy() - est_box->min().iy();
-			int cz = pts[n].iz() - est_box->min().iz();
-
-			double rx = pts[n].rx();
-			double ry = pts[n].ry();
-			double rz = pts[n].rz();
-
-			if (fast_cubic)
-			{
-				cubic_bspline_weights(rx, wx.data());
-				cubic_bspline_weights(ry, wy.data());
-				cubic_bspline_weights(rz, wz.data());
-
-				cubic_bspline_dweights(rx, dwx.data());
-				cubic_bspline_dweights(ry, dwy.data());
-				cubic_bspline_dweights(rz, dwz.data());
-			}
-			else
-			{
-				bspline_weights(bsp_order, rx, wx.data(), dwx.data());
-				bspline_weights(bsp_order, ry, wy.data(), dwy.data());
-				bspline_weights(bsp_order, rz, wz.data(), dwz.data());
-			}
-
-			// separable contraction: sum along x first (contiguous in memory),
-			// then fold each x-row result into y and z with the y/z weights
-
-
-			// *** diagnostic: checking proper interpolation box management, may be an overrun
-			/*
-			// taps run from offset -half_lo to +half_lo+1 on each axis
-			if (cx - half_lo < 0 || cx + half_lo + 1 >= bsp_nx ||
-			    cy - half_lo < 0 || cy + half_lo + 1 >= bsp_ny ||
-			    cz - half_lo < 0 || cz + half_lo + 1 >= bsp_nz)
-			{
-				if (g_stencil_out++ == 0)	// print the first one only
-				{
-					#pragma omp critical(stencil_report)
-					std::printf("\nstencil outside block: cx %d cy %d cz %d, block %d x %d x %d, half_lo %d\n",
-						cx, cy, cz, bsp_nx, bsp_ny, bsp_nz, half_lo);
-				}
-			}
-			*/
-			// *** end diagnostic
-
-
-
-			double val = 0.0, gx = 0.0, gy = 0.0, gz = 0.0;
-
-			for (int tz = 0; tz < ntap; tz++)
-			{
-				const int oz = tz - half_lo;
-				double v_z = 0.0, gx_z = 0.0, gy_z = 0.0;	// partial sums over x and y for this z
-
-				for (int ty = 0; ty < ntap; ty++)
-				{
-					const int oy = ty - half_lo;
-					const double *row = &bsp_coeffs[bsp_index(cx - half_lo, cy + oy, cz + oz)];
-
-					double sx = 0.0, sdx = 0.0;			// sums over x: weights and x-derivative weights
-					for (int tx = 0; tx < ntap; tx++)
-					{
-						sx  += wx[tx]  * row[tx];
-						sdx += dwx[tx] * row[tx];
-					}
-
-					v_z  += wy[ty]  * sx;
-					gx_z += wy[ty]  * sdx;
-					gy_z += dwy[ty] * sx;
-				}
-
-				val += wz[tz]  * v_z;
-				gx  += wz[tz]  * gx_z;
-				gy  += wz[tz]  * gy_z;
-				gz  += dwz[tz] * v_z;
-			}
-
-			ivals[n] = val;
-			dfdx[n] = gx;
-			dfdy[n] = gy;
-			dfdz[n] = gz;
-		}
+	case 3: tri_bspline_grad_t<3>(pts, ivals, dfdx, dfdy, dfdz); break;
+	case 5: tri_bspline_grad_t<5>(pts, ivals, dfdx, dfdy, dfdz); break;
+	case 7: tri_bspline_grad_t<7>(pts, ivals, dfdx, dfdy, dfdz); break;
+	default: throw Intrp_Fail();
 	}
 }
 /******************************************************************************/

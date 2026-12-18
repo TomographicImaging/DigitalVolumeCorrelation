@@ -179,6 +179,13 @@ private:
 
 	void set_bspline_poles(int order); // fills bsp_poles/bsp_gain for order (3/5/7)
 
+	// Tap evaluation for one fixed order P (3, 5, 7), called by tri_bspline /
+	// tri_bspline_grad after their checks. Defined in Interpolate.cpp; the
+	// order as a template parameter lets the tap loops unroll completely.
+	template <int P> void tri_bspline_t(const std::vector<Point> &pts, std::vector<double> &ivals) const;
+	template <int P> void tri_bspline_grad_t(const std::vector<Point> &pts, std::vector<double> &ivals,
+		std::vector<double> &dfdx, std::vector<double> &dfdy, std::vector<double> &dfdz) const;
+
 	// General uniform centered B-spline basis function of the given degree,
 	// evaluated at x (any real degree >= 0). No longer called by tri_bspline /
 	// tri_bspline_grad, which now use bspline_weights() below; kept as an
@@ -224,6 +231,35 @@ private:
 	// t in [0,1): orders 3/5/7 agree to 4e-15/7e-14/1e-12 (the growth is
 	// bspline_basis()'s own cancellation; these weights sum to 1 within 1e-15).
 	static inline void bspline_weights(int p, double t, double *w, double *dw)
+	{
+		w[0] = 1.0;
+		for (int j = 1; j <= p; ++j)
+		{
+			if (j == p && dw)
+			{
+				// w[0..p-1] holds the degree p-1 values at this point
+				dw[0] = -w[0];
+				for (int r = 1; r < p; ++r) dw[r] = w[r-1] - w[r];
+				dw[p] = w[p-1];
+			}
+
+			const double inv_j = 1.0 / j;
+			double saved = 0.0;
+			for (int r = 0; r < j; ++r)
+			{
+				const double tmp = w[r] * inv_j;
+				w[r]  = saved + (r + 1 - t) * tmp;
+				saved = (t + j - r - 1) * tmp;
+			}
+			w[j] = saved;
+		}
+	}
+
+	// Same as bspline_weights(), with the order as a template parameter so the
+	// loops unroll and 1.0/j becomes a constant. Identical arithmetic, so
+	// identical weights. Used by the tap templates below (orders 5 and 7).
+	template <int p>
+	static inline void bspline_weights_t(double t, double *w, double *dw)
 	{
 		w[0] = 1.0;
 		for (int j = 1; j <= p; ++j)
